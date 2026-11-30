@@ -867,6 +867,294 @@ const scenarios = {
   },
 };
 
+// ---------------------------------------------------- P2 lost-click probes
+
+/**
+ * P2: the + / ↶ action can be pressed before its row is hovered, and a status
+ * refresh can land between pointerdown and pointerup. Both used to swallow the
+ * click: the first because `.file-actions` had `pointer-events: none` until
+ * `:hover`, the second because `renderChanges()` replaced the pressed button
+ * node (`innerHTML = ""`) before the browser could synthesize a click. These
+ * scenarios drive real CDP pointer input and record the hit target, the DOM
+ * node identity and the messages the webview posts.
+ */
+const P2_CHANGE_PATH = "docs/rate.md";
+const P2_CHANGE_GROUP = "unstaged";
+
+function p2ActionRectExpr(pathValue, group, glyph) {
+  return `(() => {
+    const row = [...document.querySelectorAll(".change-file")].find((r) => r.dataset.path === ${JSON.stringify(pathValue)} && r.dataset.group === ${JSON.stringify(group)});
+    if (!row) return null;
+    const buttons = [...row.querySelectorAll(".file-action")];
+    const button = ${glyph ? `buttons.find((b) => b.textContent.trim() === ${JSON.stringify(glyph)})` : `buttons[0]`};
+    if (!button) return null;
+    const r = button.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, text: button.textContent.trim(), action: button.dataset.action, title: button.title, ariaLabel: button.getAttribute("aria-label") };
+  })()`;
+}
+
+function p2GroupRectExpr(groupLabel) {
+  return `(() => {
+    const header = [...document.querySelectorAll("#changes .file-group-header")].find((h) => h.querySelector(".file-group-label")?.textContent.startsWith(${JSON.stringify(groupLabel)}));
+    if (!header) return null;
+    const buttons = [...header.querySelectorAll(".file-action")];
+    const button = buttons.find((b) => b.textContent.trim() === "+") || buttons[0];
+    if (!button) return null;
+    const r = button.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, text: button.textContent.trim(), action: button.dataset.action, title: button.title, ariaLabel: button.getAttribute("aria-label") };
+  })()`;
+}
+
+function p2HitExpr(x, y) {
+  return `(() => {
+    const el = document.elementFromPoint(${x}, ${y});
+    const row = el && el.closest ? el.closest(".change-file") : null;
+    const actions = row ? row.querySelector(".file-actions") : null;
+    const style = actions ? getComputedStyle(actions) : null;
+    const buttons = row ? [...row.querySelectorAll(".file-action")] : [];
+    return {
+      hitTag: el ? el.tagName : null,
+      hitClass: el ? (el.className || "").toString() : null,
+      hitText: el && el.textContent ? el.textContent.trim().slice(0, 16) : null,
+      hitAction: el && el.dataset ? el.dataset.action || null : null,
+      rowHover: !!row && row.matches(":hover"),
+      plusHover: buttons.some((b) => b.matches(":hover")),
+      actionsOpacity: style ? style.opacity : null,
+      actionsPointerEvents: style ? style.pointerEvents : null,
+    };
+  })()`;
+}
+
+/** Render `state`, open the "more" disclosure so every change row exists, and reset the recorded posts. */
+async function p2Reset(page, state = baseState) {
+  await page.render(state);
+  await page.wait(140);
+  const opened = await page.evaluate(`(() => {
+    const more = document.querySelector("#changes details.changes-more");
+    if (!more) return false;
+    more.open = true;
+    more.dispatchEvent(new Event("toggle"));
+    return more.open;
+  })()`);
+  if (!opened) throw new Error("changes-more did not open");
+  await page.wait(140);
+  await page.evaluate(`window.__hostMessages = []; true`);
+}
+
+async function p2Messages(page) {
+  return page.evaluate(`window.__hostMessages.map((m) => ({ type: m.type, path: m.path ?? null, source: m.source ?? null }))`);
+}
+
+function p2Summarize(messages) {
+  return {
+    stageFile: messages.filter((m) => m.type === "stageFile").length,
+    restoreFile: messages.filter((m) => m.type === "restoreFile").length,
+    stageAllFiles: messages.filter((m) => m.type === "stageAllFiles").length,
+    openWorktreeDiff: messages.filter((m) => m.type === "openWorktreeDiff").length,
+    reorder: messages.filter((m) => m.type === "reorder").length,
+    all: messages.map((m) => m.type),
+  };
+}
+
+/** A state whose `changesRenderKey()` differs: the staged counter moved. */
+function p2ChangedState() {
+  return { ...baseState, stagedCount: baseState.stagedCount + 1 };
+}
+
+const p2InstallEvents = (page) => page.evaluate(`(() => {
+  window.__p2events = [];
+  window.__p2record = (e) => {
+    const t = e.target;
+    window.__p2events.push({
+      type: e.type,
+      tag: t ? t.tagName : null,
+      cls: t ? (t.className || "").toString() : null,
+      action: t && t.dataset ? t.dataset.action || null : null,
+      text: t && t.textContent ? t.textContent.trim().slice(0, 10) : null,
+    });
+  };
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) document.addEventListener(type, window.__p2record, true);
+  return true;
+})()`);
+
+Object.assign(scenarios, {
+  /**
+   * P2: a cold click on the hidden +. The pointer is parked away first, so the
+   * row is not hovered and `.file-actions` is still at `opacity: 0`. The click
+   * must reach the button anyway. The same run proves two side effects: a click
+   * on the rest of the row still opens the diff, and the action strip's gradient
+   * padding / inter-button gap are not dead zones.
+   */
+  "p2-cold-click": async (page) => {
+    await page.mouseMove(1, 1);
+    await page.wait(120);
+    await p2Reset(page);
+    const rect = await page.evaluate(p2ActionRectExpr(P2_CHANGE_PATH, P2_CHANGE_GROUP, "+"));
+    if (!rect) throw new Error("+ action not found");
+    await page.mouseMove(1, 1);
+    await page.wait(120);
+    const before = await page.evaluate(p2HitExpr(rect.x, rect.y));
+    await p2InstallEvents(page);
+    await page.mouseClick(rect.x, rect.y);
+    await page.wait(180);
+    const events = await page.evaluate(`window.__p2events`);
+    const coldMessages = p2Summarize(await p2Messages(page));
+
+    // The row itself must stay clickable. Aim left of the action strip, on the
+    // file name, and expect the row's open-diff message.
+    await page.evaluate(`window.__hostMessages = []; true`);
+    const other = await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll(".change-file")].find((r) => r.dataset.path === ${JSON.stringify(P2_CHANGE_PATH)} && r.dataset.group === ${JSON.stringify(P2_CHANGE_GROUP)});
+      const open = row.querySelector(".file-open").getBoundingClientRect();
+      return { x: open.left + Math.min(40, open.width / 2), y: open.top + open.height / 2 };
+    })()`);
+    const otherHit = await page.evaluate(p2HitExpr(other.x, other.y));
+    await page.mouseClick(other.x, other.y);
+    await page.wait(160);
+    const otherMessages = p2Summarize(await p2Messages(page));
+
+    // The gradient starts at the strip's left edge and the buttons are 2px
+    // apart. Both used to hit `.file-actions` itself (a dead zone); they must
+    // pass through to the row now.
+    const strip = await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll(".change-file")].find((r) => r.dataset.path === ${JSON.stringify(P2_CHANGE_PATH)} && r.dataset.group === ${JSON.stringify(P2_CHANGE_GROUP)});
+      const actions = row.querySelector(".file-actions").getBoundingClientRect();
+      const plus = [...row.querySelectorAll(".file-action")].find((b) => b.textContent.trim() === "+").getBoundingClientRect();
+      return {
+        padding: { x: actions.left + 3, y: plus.top + plus.height / 2 },
+        gap: { x: plus.right + 1, y: plus.top + plus.height / 2 },
+      };
+    })()`);
+    const paddingHit = await page.evaluate(p2HitExpr(strip.padding.x, strip.padding.y));
+    const gapHit = await page.evaluate(p2HitExpr(strip.gap.x, strip.gap.y));
+    await page.evaluate(`window.__hostMessages = []; true`);
+    await page.mouseClick(strip.padding.x, strip.padding.y);
+    await page.wait(160);
+    const paddingMessages = p2Summarize(await p2Messages(page));
+
+    await page.evaluate(`window.__probe = ${JSON.stringify({
+      rect, before, events, coldMessages,
+      otherArea: { point: other, hit: otherHit, messages: otherMessages },
+      strip: { paddingHit, gapHit, paddingMessages },
+    })}; true`);
+  },
+
+  /**
+   * P2: press, rebuild, release. A state whose changes key moved is posted
+   * between pointerdown and pointerup at several human-scale delays. The list
+   * must not be replaced while the pointer is down; the click lands, and the
+   * held state is applied afterwards. A 1.2s press proves the timeout fallback,
+   * and a drag session proves the existing deferred-refresh path still owns a
+   * drag's refresh.
+   */
+  "p2-press-rebuild": async (page) => {
+    const results = [];
+    for (const delay of [0, 10, 30, 60, 100, 150, 220]) {
+      await page.mouseMove(1, 1);
+      await page.wait(60);
+      await p2Reset(page);
+      const rect = await page.evaluate(p2ActionRectExpr(P2_CHANGE_PATH, P2_CHANGE_GROUP, "+"));
+      if (!rect) throw new Error("+ action not found");
+      await page.mouseMove(rect.x, rect.y);
+      await page.wait(100);
+      const before = await page.evaluate(p2HitExpr(rect.x, rect.y));
+      await page.evaluate(`(() => {
+        const row = [...document.querySelectorAll(".change-file")].find((r) => r.dataset.path === ${JSON.stringify(P2_CHANGE_PATH)} && r.dataset.group === ${JSON.stringify(P2_CHANGE_GROUP)});
+        window.__p2row = row;
+        window.__p2button = [...row.querySelectorAll(".file-action")].find((b) => b.textContent.trim() === "+");
+        return true;
+      })()`);
+      await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", buttons: 1, clickCount: 1 });
+      await page.post(p2ChangedState());
+      if (delay) await page.wait(delay);
+      const held = await page.evaluate(`({
+        rowSameNode: !!window.__p2row && window.__p2row.isConnected,
+        buttonSameNode: !!window.__p2button && window.__p2button.isConnected,
+        trace: window.__grvUiTrace(),
+      })`);
+      await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", buttons: 0, clickCount: 1 });
+      await page.wait(180);
+      const messages = p2Summarize(await p2Messages(page));
+      const applied = await page.evaluate(`document.querySelector("#changes .changes-label")?.textContent ?? null`);
+      results.push({ delay, before, held, messages, applied });
+    }
+
+    // Long press: the 1s fallback must apply the held state even though the
+    // pointer is still down.
+    await page.mouseMove(1, 1);
+    await page.wait(60);
+    await p2Reset(page);
+    const longRect = await page.evaluate(p2ActionRectExpr(P2_CHANGE_PATH, P2_CHANGE_GROUP, "+"));
+    await page.mouseMove(longRect.x, longRect.y);
+    await page.wait(100);
+    await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x: longRect.x, y: longRect.y, button: "left", buttons: 1, clickCount: 1 });
+    await page.post(p2ChangedState());
+    await page.wait(1200);
+    const longPressDuring = await page.evaluate(`({
+      label: document.querySelector("#changes .changes-label")?.textContent ?? null,
+      trace: window.__grvUiTrace(),
+    })`);
+    await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: longRect.x, y: longRect.y, button: "left", buttons: 0, clickCount: 1 });
+    await page.wait(180);
+    const longPress = { during: longPressDuring, messages: p2Summarize(await p2Messages(page)) };
+
+    // A drag owns its deferred refresh exactly as before. Move the third
+    // (unlocked) commit one row down, post the same changed state, then release.
+    await page.mouseMove(1, 1);
+    await page.wait(60);
+    await p2Reset(page);
+    await page.evaluate(`(() => {
+      window.__p2row = [...document.querySelectorAll(".change-file")].find((r) => r.dataset.path === ${JSON.stringify(P2_CHANGE_PATH)} && r.dataset.group === ${JSON.stringify(P2_CHANGE_GROUP)});
+      return true;
+    })()`);
+    await page.dragGrip(3, 4);
+    await page.post(p2ChangedState());
+    await page.wait(120);
+    const dragDuring = await page.evaluate(`({
+      trace: window.__grvUiTrace(),
+      label: document.querySelector("#changes .changes-label")?.textContent ?? null,
+      rowSameNode: !!window.__p2row && window.__p2row.isConnected,
+    })`);
+    await page.evaluate(`(() => {
+      const grip = document.querySelectorAll(".commit")[3]?.querySelector(".grip");
+      const target = document.querySelectorAll(".commit")[4];
+      if (!grip || !target) return false;
+      const r = target.getBoundingClientRect();
+      grip.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", isPrimary: true, clientX: r.left + r.width / 2, clientY: r.top + r.height * 0.75, buttons: 0 }));
+      return true;
+    })()`);
+    await page.wait(180);
+    const dragAfter = await page.evaluate(`({
+      trace: window.__grvUiTrace(),
+      label: document.querySelector("#changes .changes-label")?.textContent ?? null,
+    })`);
+    const drag = { during: dragDuring, after: dragAfter, messages: p2Summarize(await p2Messages(page)) };
+
+    await page.evaluate(`window.__probe = ${JSON.stringify({ results, longPress, drag })}; true`);
+  },
+
+  /**
+   * P2: the group header's + has the same cold-click problem. No hover, no
+   * prior pointer movement: the first press must post `stageAllFiles`.
+   */
+  "p2-group-click": async (page) => {
+    await page.mouseMove(1, 1);
+    await page.wait(120);
+    await p2Reset(page);
+    const rect = await page.evaluate(p2GroupRectExpr("Changes"));
+    if (!rect) throw new Error("group + action not found");
+    await page.mouseMove(1, 1);
+    await page.wait(120);
+    const before = await page.evaluate(p2HitExpr(rect.x, rect.y));
+    await p2InstallEvents(page);
+    await page.mouseClick(rect.x, rect.y);
+    await page.wait(180);
+    const events = await page.evaluate(`window.__p2events`);
+    const messages = p2Summarize(await p2Messages(page));
+    await page.evaluate(`window.__probe = ${JSON.stringify({ rect, before, events, messages })}; true`);
+  },
+});
+
 // ------------------------------------------------------- refresh/focus probes
 
 /**
