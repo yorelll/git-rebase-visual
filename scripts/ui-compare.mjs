@@ -27,27 +27,20 @@ const afterDir = path.resolve(flag("after", "D:/tmp/cmp/after"));
 const outFile = path.resolve(flag("out", "docs/ui-reivew/compare-0-8-6.html"));
 const title = flag("title", "Git Rebase Visual — UI 0.8.6 修改前后对比");
 
-/** Every change shipped in batches 1–5, A–C, with the numbers that justify it. */
+/** Every change shipped in the 0.9.1 round (batches A–C), with the numbers. */
 const changes = [
-  ["P0-1", "拖拽提示行常驻", "空闲时 `display:none`，抓取瞬间出现，把列表顶下 24px", "常驻一行，空闲显示「拖动 ⋮⋮ 重排 · Alt+↑↓ 移动一位」", ["drag", "list-idle", "filter"]],
-  ["P0-2", "插入指示线", "`border-top: 2px`，拖拽时行高 +2px、下方行跳动", "`inset box-shadow`，零布局影响", ["drag"]],
-  ["P0-3", "作者圆点描边", "常规主题回落到 `focusBorder`，每个圆点都像被选中", "`1px solid transparent`，HC 仍由媒体查询接管", ["list-idle", "menu"]],
-  ["P0-4", "浮层阴影", "硬编码 40% 黑", "`--vscode-widget-shadow`", ["menu", "tooltip"]],
-  ["P0-5", "按钮 hover", "`opacity: 0.9`（文字一起变淡）", "`button-*HoverBackground` token", ["menu", "rebase-conflict"]],
-  ["P1-6", "按压反馈", "无 `:active`", "`scale(0.97)` 160ms", ["focus-btn"]],
-  ["P1-14", "拖拽抓取态", "只降透明度", "虚线 outline + 120ms 过渡", ["drag"]],
-  ["P1-7~13", "浮层出现动画", "瞬时出现", "菜单/tooltip 从触发点生长；toast/banner 淡入；键盘菜单免动画", ["menu", "tooltip"]],
-  ["P2-17", "数字等宽", "轮询刷新时 `↑12 ↓3` 左右抖", "`tabular-nums`", ["list-idle"]],
-  ["P2-19", "分组标题", "全大写 + 字间距", "正常大小写、正常字距", ["list-idle", "menu"]],
-  ["V1/C1", "菜单选中项图标与快捷键", "灰字压蓝底 1.67:1", "`color: inherit` → 4.53 / 6.31", ["menu", "menu-hover", "menu-hover-danger"]],
-  ["C2", "危险项 hover", "红字压蓝底 1.35:1", "选中态用 `menu-selectionForeground` → 4.53 / 6.31", ["menu-hover-danger"]],
-  ["V8", "菜单 emoji 被裁", "14px 盒装 17–18px 字形", "`1.4em`，`scrollWidth` 18→18", ["menu", "menu-batch"]],
-  ["V2", "tooltip 徽标", "`badge-background` 配 `descriptionForeground` 2.28:1", "`badge-foreground` → 5.83", ["tooltip"]],
-  ["V3", "改动列表 M 标记", "`editorWarning` 2.93:1", "`gitDecoration.modifiedResourceForeground` → 5.88", ["more-options", "rebase-edit"]],
-  ["V7", "过滤框双清除入口", "Chromium 原生 × 与页面「清除」并存", "隐藏原生取消按钮", ["filter"]],
-  ["C3", "primary 焦点环", "环与按钮同色，键盘用户看不到焦点", "环移入填充并用 `button-foreground` → 4.53 / 6.31", ["focus-btn"]],
-  ["C4", "超长错误横幅", "594px 高，列表只剩 15px", "高度上界 + 内部滚动", ["error-long"]],
-  ["C5", "待重放行", "`opacity: 0.62` 把 meta 压到 3.31", "`0.8`，有效对比度 ≥4.5", ["pending"]],
+  ["N1", "焦点跨刷新存活", "每 1.5s 轮询重建 DOM，键盘焦点丢回 body；Alt+↓ 只能走一步", "按 data-hash/action 恢复焦点；两次 Alt+↓ 产生 2 条 reorder", ["focus-refresh", "kbd-focus-loss", "locked-run-focus"]],
+  ["N8", "相同 state 不重绘", "相同 state 仍产生 banner 4 / list 12 个 mutation（aria-live 每 1.5s 重写）", "相同/等价 state 全区域 mutation 为 0", ["live-mutation"]],
+  ["K2", "error 横幅键盘可滚动", "`tabIndex=-1`，PageDown 只滚文档", "可滚动时 `tabindex=0`，PageDown 滚动横幅", ["error-keyboard", "error-long"]],
+  ["N2", "时间轴 listbox 语义", "8 行全 tabIndex=0、方向键不移动、无 aria-multiselectable、搜索框混在 listbox 内", "roving tabindex + ↑/↓/Home/End；内层 listbox 只装 option/group；可达计数诚实", ["list-idle", "ax", "kbd-list"]],
+  ["N6", "变更列表死停靠", "`.change-file` 行可聚焦但 Enter 无动作，小状态 37 个 Tab 停靠", "移除行级 tabIndex，停靠降到 23；动作仍可达", ["tab-order", "more-options"]],
+  ["N5", "tooltip 图标按钮", "AX name 是 `⧉` / `◫`", "加 aria-label → 中文动作名", ["tooltip", "ax"]],
+  ["N9", "禁用菜单项理由", "禁用项被焦点循环跳过，理由永远听不到", "`aria-disabled` + 可聚焦 + Enter 被忽略并播报理由", ["menu-keyboard"]],
+  ["K1", "菜单窄栏溢出", "300px 溢出 26px、260px 溢出 66px，快捷键提示被裁", "`max-width: calc(100vw - 8px)` + 标签省略；200/260/300 均不溢出", ["menu"]],
+  ["K3", "选中/停靠行 meta", "dark 选中 4.36、pending 选中有效 3.37、停靠 4.42", "选中/停靠改用成对前景色 → 7.36 / 5.35 / 11.99", ["selected", "pending-selected", "pending", "pending-hover", "rebase-edit"]],
+  ["N3", "次级/停靠焦点环", "dark 次级 2.87、light 停靠 2.93（<3:1）", "改用成对前景色 → 8.10 / 17.14", ["focus-btn-secondary", "focus-stopped"]],
+  ["N4", "compose 字段 label", "三个输入无程序化 label，读屏只报「编辑框」", "加 `for`，点 label 聚焦，AX name 为字段名", ["compose-edit", "compose-ai"]],
+  ["N7", "compose 错误文本", "light 3.35:1", "正文中性色 + 红色左边框 → 11.20", ["compose-error"]],
 ];
 
 const list = (dir) => {
