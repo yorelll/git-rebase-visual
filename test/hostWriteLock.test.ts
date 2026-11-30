@@ -239,7 +239,14 @@ test("a failed write still releases the lock and refreshes", async (t) => {
 
   await stage(provider, "missing.txt");
   assert.equal(provider.mutations.isBusy(), false, "the lock is released on the failure path");
-  await waitFor(() => posts.some((message) => message?.type === "state"), "the failure-path refresh");
+  // The failure-path refresh is real Git work; under the full suite's
+  // concurrent load a fixed 5 s window was too tight. `close()` waits for the
+  // single-flight loop itself (up to 60 s) instead of sampling posts.
+  await harness.close();
+  assert.ok(
+    posts.some((message) => message?.type === "state"),
+    "the failure-path refresh published a state"
+  );
   assert.ok(
     stub.messages.some((entry) => entry.level === "error"),
     "the failed write is reported"
