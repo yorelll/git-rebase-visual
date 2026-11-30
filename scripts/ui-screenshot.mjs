@@ -807,16 +807,16 @@ const scenarios = {
         };
       });
     })()`);
-    // The same letters in a UI-font lane and in the editor-font lane, so the
-    // screenshots can be compared side by side. The probe records which box is
-    // narrower: the 13px lane or the glyph inside it.
+    // The same letters in a UI-font lane and in the former editor-font lane,
+    // so the screenshots can be compared side by side. The probe records which
+    // box is narrower: the 13px lane or the glyph inside it.
     const reference = await page.evaluate(`(() => {
       const host = document.createElement("div");
       host.id = "reference-lane";
       host.style.cssText = "position:fixed; left:8px; bottom:8px; z-index:9999; background:var(--vscode-editor-background); border:1px solid var(--vscode-panel-border); padding:6px 8px; font:13px var(--vscode-font-family); color:var(--vscode-foreground);";
       host.innerHTML = '<div style="font-size:10px;color:var(--vscode-descriptionForeground)">native SCM badge: 90% UI font, 600 weight, 5px left margin, no fixed width</div>' +
         '<div><span style="display:inline-block;min-width:16px;margin-left:5px;font-size:11.7px;font-weight:600;text-align:center;color:var(--vscode-gitDecoration-modifiedResourceForeground)">M</span><span style="font-weight:600">file.ts</span></div>' +
-        '<div style="margin-top:4px;font-size:10px;color:var(--vscode-descriptionForeground)">current: 13px lane, 11px 700 editor font</div>' +
+        '<div style="margin-top:4px;font-size:10px;color:var(--vscode-descriptionForeground)">former: 13px lane, 11px 700 editor font</div>' +
         '<div><span style="display:inline-block;width:13px;text-align:center;font:700 11px var(--vscode-editor-font-family, monospace);color:var(--vscode-gitDecoration-modifiedResourceForeground)">M</span><span style="margin-left:6px">file.ts</span></div>';
       document.body.appendChild(host);
       return { text: host.textContent, rect: host.getBoundingClientRect().toJSON() };

@@ -298,7 +298,6 @@ test("compose fields have programmatic labels and their labels focus them", () =
   }
 });
 
-// ---------------------------------------------------------------- N7: error
 // ------------------------------------------------------- batch E1: clear/state
 test("the clear control is a compact icon and the state lane uses the UI font", () => {
   // A bare × in the shared `.btn` box would still measure 27×23 because of the
@@ -315,6 +314,7 @@ test("the clear control is a compact icon and the state lane uses the UI font", 
   assert.equal(declaration(".change-file .file-state", "opacity"), undefined, "the badge is not dimmed");
 });
 
+// ---------------------------------------------------------------- N7: error
 test("compose error copy meets AA while red stays on the border", () => {
   const document = new JSDOM(composeDocument(), { runScripts: "outside-only", url: "https://compose.test/" });
   try {
