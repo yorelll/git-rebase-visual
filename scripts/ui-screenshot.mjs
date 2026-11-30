@@ -739,6 +739,132 @@ const scenarios = {
     await page.tabTo(".tooltip .tip-actions .btn", { after: "[...document.querySelectorAll('.commit')].at(-1)" });
     await page.wait(120);
   },
+
+  /**
+   * P3: the M/A/D/U lane. Reports the box the stylesheet allocates, the ink box
+   * of the glyph itself (Range), the computed font, and the spacing to the file
+   * name. Also renders the same letters in the UI font and in several editor
+   * fonts so "narrow" can be attributed to the box or to the typeface.
+   */
+  "p3-state-lane": async (page) => {
+    await page.render(baseState);
+    await page.wait(140);
+    const opened = await page.evaluate(`(() => {
+      const more = document.querySelector("#changes details.changes-more");
+      if (!more) return false;
+      more.open = true;
+      more.dispatchEvent(new Event("toggle"));
+      return more.open;
+    })()`);
+    if (!opened) throw new Error("changes-more did not open");
+    await page.wait(140);
+    const metrics = await page.evaluate(`(() => {
+      const rows = [...document.querySelectorAll(".change-file")];
+      const inkWidth = (el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const rects = [...range.getClientRects()];
+        return rects.length ? { left: rects[0].left, right: rects[rects.length - 1].right, width: rects[rects.length - 1].right - rects[0].left, height: rects[0].height } : null;
+      };
+      const measure = (text, font) => {
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        ctx.font = font;
+        return { width: ctx.measureText(text).width, font };
+      };
+      return rows.map((row) => {
+        const state = row.querySelector(".file-state");
+        const name = row.querySelector(".file-name");
+        const open = row.querySelector(".file-open");
+        const s = getComputedStyle(state);
+        const rowStyle = getComputedStyle(row);
+        const sr = state.getBoundingClientRect();
+        const nr = name.getBoundingClientRect();
+        const rr = row.getBoundingClientRect();
+        return {
+          path: row.dataset.path,
+          group: row.dataset.group,
+          mark: state.textContent,
+          className: state.className,
+          title: state.title,
+          ariaLabel: state.getAttribute("aria-label"),
+          box: { width: sr.width, height: sr.height, left: sr.left, right: sr.right, top: sr.top },
+          ink: inkWidth(state),
+          computed: {
+            width: s.width, flexBasis: s.flexBasis, flex: s.flex, font: s.font, fontFamily: s.fontFamily, fontSize: s.fontSize, fontWeight: s.fontWeight,
+            letterSpacing: s.letterSpacing, lineHeight: s.lineHeight, textAlign: s.textAlign, padding: s.padding, overflow: s.overflow, color: s.color,
+          },
+          clientWidth: state.clientWidth, scrollWidth: state.scrollWidth, clientHeight: state.clientHeight, scrollHeight: state.scrollHeight,
+          gapToName: nr.left - sr.right,
+          rowGap: rowStyle.gap,
+          rowPadding: rowStyle.padding,
+          rowHeight: rr.height,
+          openHeight: open.getBoundingClientRect().height,
+          uiFontMeasure: measure(state.textContent, '700 11px "Segoe UI", sans-serif'),
+          editorFontMeasure: measure(state.textContent, s.font),
+          uiFontAt13: measure(state.textContent, '600 11.7px "Segoe UI", sans-serif'),
+          fonts: ["Consolas", "Cascadia Code", "Fira Code", "JetBrains Mono", "Courier New", "monospace"].map((family) => measure(state.textContent, '700 11px "' + family + '", monospace')),
+        };
+      });
+    })()`);
+    // The same letters in a UI-font lane and in the editor-font lane, so the
+    // screenshots can be compared side by side. The probe records which box is
+    // narrower: the 13px lane or the glyph inside it.
+    const reference = await page.evaluate(`(() => {
+      const host = document.createElement("div");
+      host.id = "reference-lane";
+      host.style.cssText = "position:fixed; left:8px; bottom:8px; z-index:9999; background:var(--vscode-editor-background); border:1px solid var(--vscode-panel-border); padding:6px 8px; font:13px var(--vscode-font-family); color:var(--vscode-foreground);";
+      host.innerHTML = '<div style="font-size:10px;color:var(--vscode-descriptionForeground)">native SCM badge: 90% UI font, 600 weight, 5px left margin, no fixed width</div>' +
+        '<div><span style="display:inline-block;min-width:16px;margin-left:5px;font-size:11.7px;font-weight:600;text-align:center;color:var(--vscode-gitDecoration-modifiedResourceForeground)">M</span><span style="font-weight:600">file.ts</span></div>' +
+        '<div style="margin-top:4px;font-size:10px;color:var(--vscode-descriptionForeground)">current: 13px lane, 11px 700 editor font</div>' +
+        '<div><span style="display:inline-block;width:13px;text-align:center;font:700 11px var(--vscode-editor-font-family, monospace);color:var(--vscode-gitDecoration-modifiedResourceForeground)">M</span><span style="margin-left:6px">file.ts</span></div>';
+      document.body.appendChild(host);
+      return { text: host.textContent, rect: host.getBoundingClientRect().toJSON() };
+    })()`);
+    await page.evaluate(`window.__probe = ${JSON.stringify({ metrics, reference })}; true`);
+  },
+
+  /**
+   * P1: the filter's clear affordance. Reports its visible label, accessible
+   * name, tooltip, box, computed styling and the real Tab stop from the focused
+   * search input. The `filter` scenario already proves the stop is reachable;
+   * this scenario records what it is.
+   */
+  "p1-clear": async (page) => {
+    await page.render(baseState);
+    await page.wait(150);
+    await page.typeSearch("cif");
+    await page.wait(150);
+    const before = await page.evaluate(`(() => {
+      const controls = document.querySelector(".list-controls");
+      const search = controls.querySelector(".commit-search");
+      const clear = controls.querySelector(".btn");
+      const r = clear ? clear.getBoundingClientRect() : null;
+      const s = clear ? getComputedStyle(clear) : null;
+      return {
+        searchValue: search.value,
+        searchType: search.type,
+        clear: clear ? {
+          text: clear.textContent, title: clear.title, ariaLabel: clear.getAttribute("aria-label"), action: clear.dataset.action,
+          className: clear.className, tabIndex: clear.tabIndex, rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+          padding: s.padding, font: s.font, background: s.backgroundColor, color: s.color,
+        } : null,
+        controlsChildren: [...controls.children].map((el) => el.tagName + "." + (el.className || "").toString().trim().replace(/\\s+/g, ".")),
+        nativeCancelHidden: [...document.styleSheets].flatMap((sheet) => {
+          let rules = [];
+          try { rules = [...sheet.cssRules]; } catch { return []; }
+          return rules.filter((rule) => rule.selectorText && rule.selectorText.includes("::-webkit-search-cancel-button")).map((rule) => rule.selectorText);
+        }),
+      };
+    })()`);
+    await page.tabTo(".list-controls .btn");
+    const tabStop = await page.evaluate(`(() => {
+      const el = document.activeElement;
+      return el ? { tag: el.tagName, text: el.textContent, ariaLabel: el.getAttribute("aria-label"), action: el.dataset.action ?? null } : null;
+    })()`);
+    await page.tabTo(".commit-search", { after: "[...document.querySelectorAll('.list-controls .btn')][0]", shift: true });
+    await page.evaluate(`window.__probe = ${JSON.stringify({ before, tabStop })}; true`);
+  },
 };
 
 // ------------------------------------------------------- refresh/focus probes
