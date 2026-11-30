@@ -865,6 +865,141 @@ const scenarios = {
     await page.tabTo(".commit-search", { after: "[...document.querySelectorAll('.list-controls .btn')][0]", shift: true });
     await page.evaluate(`window.__probe = ${JSON.stringify({ before, tabStop })}; true`);
   },
+
+  /**
+   * E4: the clear control has to sit inside the search field's right edge, like
+   * VS Code's own search box, instead of being a sibling flex item between the
+   * input and the count. The probe records the two rects and every containment
+   * edge, the padding the stylesheet reserves for the glyph, the real Tab walk
+   * (input → × → input) and what a pointer click leaves behind (filter cleared,
+   * count back to N / N, × gone, focus returned to the input). The query is
+   * deliberately longer than the field so the visible tail lands on the content
+   * edge; if padding-right were too small, that tail would paint under the ×.
+   * Run the harness at --width 300 and 340 to prove the icon stays flush at
+   * both sidebar widths (the probe reports window.innerWidth).
+   */
+  "e4-in-field-clear": async (page) => {
+    const longQuery = "feat(cif) ".repeat(14).trim();
+    const caretToEnd = `(() => {
+      const input = document.querySelector(".commit-search");
+      if (!input) return false;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      return true;
+    })()`;
+    await page.render(baseState);
+    await page.wait(150);
+    await page.typeSearch(longQuery);
+    await page.wait(150);
+    await page.evaluate(caretToEnd);
+    await page.wait(80);
+
+    const before = await page.evaluate(`(() => {
+      const controls = document.querySelector(".list-controls");
+      const input = controls.querySelector(".commit-search");
+      const field = input.closest(".search-field");
+      const clear = controls.querySelector('button[data-action="clear-filter"]');
+      const ir = input.getBoundingClientRect();
+      const cr = clear ? clear.getBoundingClientRect() : null;
+      const fr = field ? field.getBoundingClientRect() : null;
+      const s = getComputedStyle(input);
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      ctx.font = s.font;
+      const textWidth = ctx.measureText(input.value).width;
+      const borderRight = parseFloat(s.borderRightWidth) || 0;
+      const paddingRight = parseFloat(s.paddingRight) || 0;
+      const contentRight = ir.right - borderRight - paddingRight;
+      return {
+        width: window.innerWidth,
+        structure: {
+          controlsChildren: [...controls.children].map((el) => el.tagName + "." + (el.className || "").toString().trim().replace(/\\s+/g, ".")),
+          fieldExists: !!field,
+          fieldChildren: field ? [...field.children].map((el) => el.tagName + "." + (el.className || "").toString().trim().replace(/\\s+/g, ".")) : null,
+          inputParent: input.parentElement.tagName + "." + (input.parentElement.className || "").toString().trim().replace(/\\s+/g, "."),
+        },
+        input: {
+          rect: { left: ir.left, right: ir.right, top: ir.top, bottom: ir.bottom, width: ir.width, height: ir.height },
+          type: input.type,
+          valueLength: input.value.length,
+          paddingRight,
+          borderRight,
+          boxSizing: s.boxSizing,
+          computedWidth: s.width,
+          clientWidth: input.clientWidth,
+          scrollWidth: input.scrollWidth,
+          textWidth,
+          contentRight,
+        },
+        field: fr ? { left: fr.left, right: fr.right, top: fr.top, bottom: fr.bottom, width: fr.width, height: fr.height } : null,
+        clear: clear ? {
+          rect: { left: cr.left, right: cr.right, top: cr.top, bottom: cr.bottom, width: cr.width, height: cr.height },
+          text: clear.textContent,
+          ariaLabel: clear.getAttribute("aria-label"),
+          title: clear.title,
+          action: clear.dataset.action,
+          rightInset: ir.right - cr.right,
+          verticalCenterDelta: ((cr.top + cr.bottom) / 2) - ((ir.top + ir.bottom) / 2),
+        } : null,
+        containment: clear ? {
+          left: cr.left >= ir.left,
+          right: cr.right <= ir.right,
+          top: cr.top >= ir.top,
+          bottom: cr.bottom <= ir.bottom,
+          fullyInside: cr.left >= ir.left && cr.right <= ir.right && cr.top >= ir.top && cr.bottom <= ir.bottom,
+          rightGapToInput: ir.right - cr.right,
+          textClearance: cr.left - contentRight,
+        } : null,
+        count: controls.querySelector(".selection-count")?.textContent ?? null,
+        nativeCancel: [...document.styleSheets].flatMap((sheet) => {
+          let rules = [];
+          try { rules = [...sheet.cssRules]; } catch { return []; }
+          return rules
+            .filter((rule) => rule.selectorText && rule.selectorText.includes("::-webkit-search-cancel-button"))
+            .map((rule) => ({ selector: rule.selectorText, display: rule.style.getPropertyValue("display"), appearance: rule.style.getPropertyValue("-webkit-appearance") }));
+        }),
+      };
+    })()`);
+
+    const snapshot = `(() => {
+      const el = document.activeElement;
+      return el ? { tag: el.tagName, className: (el.className || "").toString(), value: el.value ?? null, action: el.dataset?.action ?? null } : null;
+    })()`;
+    await page.tabTo(".list-controls .btn");
+    const tabForward = await page.evaluate(snapshot);
+    await page.tabTo(".commit-search", { after: "[...document.querySelectorAll('.list-controls .btn')][0]", shift: true });
+    const tabBack = await page.evaluate(snapshot);
+
+    const target = await page.evaluate(`(() => {
+      const clear = document.querySelector('.list-controls button[data-action="clear-filter"]');
+      if (!clear) return null;
+      const r = clear.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (!target) throw new Error("the filtered list has no clear control to click");
+    await page.mouseClick(target.x, target.y);
+    await page.wait(160);
+    const after = await page.evaluate(`(() => {
+      const controls = document.querySelector(".list-controls");
+      const input = controls.querySelector(".commit-search");
+      return {
+        value: input.value,
+        count: controls.querySelector(".selection-count")?.textContent ?? null,
+        clearGone: controls.querySelector('button[data-action="clear-filter"]') === null,
+        activeClass: (document.activeElement?.className || "").toString(),
+        activeIsInput: document.activeElement === input,
+        inputRect: input.getBoundingClientRect().toJSON(),
+      };
+    })()`);
+
+    // Leave the scenario in the state the screenshot is meant to show: a
+    // filtered list with a long query whose caret sits at the end.
+    await page.typeSearch(longQuery);
+    await page.wait(140);
+    await page.evaluate(caretToEnd);
+    await page.wait(100);
+    await page.evaluate(`window.__probe = ${JSON.stringify({ longQuery, before, tabForward, tabBack, after })}; true`);
+  },
 };
 
 // ---------------------------------------------------- P2 lost-click probes
