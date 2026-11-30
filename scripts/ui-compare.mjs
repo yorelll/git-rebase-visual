@@ -29,18 +29,11 @@ const title = flag("title", "Git Rebase Visual — UI 0.8.6 修改前后对比")
 
 /** Every change shipped in the 0.9.1 round (batches A–C), with the numbers. */
 const changes = [
-  ["N1", "焦点跨刷新存活", "每 1.5s 轮询重建 DOM，键盘焦点丢回 body；Alt+↓ 只能走一步", "按 data-hash/action 恢复焦点；两次 Alt+↓ 产生 2 条 reorder", ["focus-refresh", "kbd-focus-loss", "locked-run-focus"]],
-  ["N8", "相同 state 不重绘", "相同 state 仍产生 banner 4 / list 12 个 mutation（aria-live 每 1.5s 重写）", "相同/等价 state 全区域 mutation 为 0", ["live-mutation"]],
-  ["K2", "error 横幅键盘可滚动", "`tabIndex=-1`，PageDown 只滚文档", "可滚动时 `tabindex=0`，PageDown 滚动横幅", ["error-keyboard", "error-long"]],
-  ["N2", "时间轴 listbox 语义", "8 行全 tabIndex=0、方向键不移动、无 aria-multiselectable、搜索框混在 listbox 内", "roving tabindex + ↑/↓/Home/End；内层 listbox 只装 option/group；可达计数诚实", ["list-idle", "ax", "kbd-list"]],
-  ["N6", "变更列表死停靠", "`.change-file` 行可聚焦但 Enter 无动作，小状态 37 个 Tab 停靠", "移除行级 tabIndex，停靠降到 23；动作仍可达", ["tab-order", "more-options"]],
-  ["N5", "tooltip 图标按钮", "AX name 是 `⧉` / `◫`", "加 aria-label → 中文动作名", ["tooltip", "ax"]],
-  ["N9", "禁用菜单项理由", "禁用项被焦点循环跳过，理由永远听不到", "`aria-disabled` + 可聚焦 + Enter 被忽略并播报理由", ["menu-keyboard"]],
-  ["K1", "菜单窄栏溢出", "300px 溢出 26px、260px 溢出 66px，快捷键提示被裁", "`max-width: calc(100vw - 8px)` + 标签省略；200/260/300 均不溢出", ["menu"]],
-  ["K3", "选中/停靠行 meta", "dark 选中 4.36、pending 选中有效 3.37、停靠 4.42", "选中/停靠改用成对前景色 → 7.36 / 5.35 / 11.99", ["selected", "pending-selected", "pending", "pending-hover", "rebase-edit"]],
-  ["N3", "次级/停靠焦点环", "dark 次级 2.87、light 停靠 2.93（<3:1）", "改用成对前景色 → 8.10 / 17.14", ["focus-btn-secondary", "focus-stopped"]],
-  ["N4", "compose 字段 label", "三个输入无程序化 label，读屏只报「编辑框」", "加 `for`，点 label 聚焦，AX name 为字段名", ["compose-edit", "compose-ai"]],
-  ["N7", "compose 错误文本", "light 3.35:1", "正文中性色 + 红色左边框 → 11.20", ["compose-error"]],
+  ["P1", "搜索清除按钮", "文字「清除」43×23 胶囊，无可访问名", "× 图标 21×18.8，aria-label「清除搜索」", ["filter", "ax"]],
+  ["P3", "M/U/D 状态字母", "编辑器等宽 700 11px，M 字形仅 6.06px", "UI 字体 600 11.5px，M 字形 10.64px（+76%）", ["more-options", "list-idle"]],
+  ["P2-C", "动作条冷点击", "未 hover 时 pointer-events:none，pointerdown 落在 .file-path，click 丢失：0 条消息", "按钮始终可命中：冷点击 1 条 stageFile；渐变/间隙穿透到打开 diff", ["p1-clear"]],
+  ["P2-B", "按下期间列表重建", "pointerdown 与 pointerup 之间重建 changes，7 档 delay 全部 0 条消息", "按下期间只保留最新 state，释放后重建一次：7 档全部 1 条", []],
+  ["P2-A", "写锁跨整次 refresh", "release 在 refresh 返回后（实测 9987ms 窗口），期间的第二次点击被 busy 静默丢弃", "release 早于 refresh（1617ms 仅写路径）；busy 拒绝在侧栏提示并按 owner 节流", []],
 ];
 
 const list = (dir) => {
