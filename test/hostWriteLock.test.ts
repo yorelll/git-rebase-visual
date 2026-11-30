@@ -258,33 +258,158 @@ test("refresh requests never run concurrently; an overlapping request becomes on
   await seed(harness);
 
   const entered = deferred();
-  const secondEntered = deferred();
   const gate = deferred();
   const realCompute = locks.computePatchId.bind(locks);
   let computeEntries = 0;
   locks.computePatchId = async (repo: string, hash: string) => {
     computeEntries += 1;
     if (computeEntries === 1) entered.resolve();
-    if (computeEntries >= 2) secondEntered.resolve();
     await gate.promise;
     return realCompute(repo, hash);
   };
 
+  // Count refresh-body runs. Conditional polling on this counter replaces the
+  // fixed sleep: when refreshes are serialized the second body cannot start
+  // while the first is parked, and the decision only costs the poll window.
+  const realOnce = provider.refreshOnce.bind(provider);
+  let runs = 0;
+  provider.refreshOnce = async () => {
+    runs += 1;
+    await realOnce();
+  };
+
   const first = provider.refresh();
   await entered.promise;
-  // Request a second refresh while the first is parked inside Git. If refreshes
-  // are serialized, it must not reach Git until the first run finishes.
+  // Request a second refresh while the first is parked inside Git.
   const second = provider.refresh();
-  // A refresh is a dozen Git calls, so give the unserialized case enough time
-  // to reach the parked call before deciding.
-  const ranConcurrently = await Promise.race([
-    secondEntered.promise.then(() => true),
-    sleep(7000).then(() => false),
-  ]);
+  let secondStartedWhileParked = false;
+  const deadline = Date.now() + 1000;
+  while (Date.now() < deadline) {
+    if (runs >= 2) {
+      secondStartedWhileParked = true;
+      break;
+    }
+    await sleep(5);
+  }
   gate.resolve();
   await Promise.all([first, second]);
   await harness.close();
 
-  assert.equal(ranConcurrently, false, "a second refresh must not run while the first is still reading Git");
-  assert.ok(computeEntries >= 2, `the overlapping request ran once afterwards (entries=${computeEntries})`);
+  assert.equal(secondStartedWhileParked, false, "a second refresh must not run while the first is still reading Git");
+  assert.ok(runs >= 2, `the overlapping request ran once afterwards (runs=${runs})`);
+  assert.ok(computeEntries >= 2, `the overlapping request reached Git afterwards (entries=${computeEntries})`);
+});
+
+test("a refresh queued behind a settled-but-unreleased owner is not dropped by the read path", async (t) => {
+  const harness = createHarness(t);
+  const { provider, posts } = harness;
+  await seed(harness, { lock: false });
+  posts.length = 0;
+
+  const acquired = provider.mutations.tryAcquire({
+    action: "rebaseTo",
+    label: "停靠变基",
+    source: "webview:test",
+  });
+  assert.equal(acquired.ok, true);
+  if (!acquired.ok) return;
+  // The owner's task promise settled, but its `finally` release was lost. A
+  // refresh was deferred while that owner still made the lock look busy.
+  provider.mutations.markSettled(acquired.owner);
+  provider.refreshQueued = true;
+  assert.equal(provider.mutations.isBusy(), true, "the stale owner still looks busy");
+
+  // A read-only message reaps the settled owner. It has no mutation `finally`
+  // and must still run the queued refresh.
+  await provider.onMessage({ type: "copyText", text: "x", source: "webview:test" });
+  await harness.close();
+
+  assert.equal(provider.mutations.isBusy(), false, "the stale lock is gone");
+  assert.equal(provider.refreshQueued, false, "the queued refresh was consumed");
+  assert.ok(
+    posts.some((message) => message?.type === "state"),
+    "the queued refresh ran instead of waiting for the next 1.5 s poll"
+  );
+});
+
+test("repeated busy clicks produce one inline toast and one warning per owner", async (t) => {
+  const harness = createHarness(t);
+  const { provider, posts } = harness;
+  await seed(harness, { lock: false });
+  stub.messages.length = 0;
+  posts.length = 0;
+
+  const owner = provider.mutations.tryAcquire({
+    action: "rebaseTo",
+    label: "停靠变基",
+    source: "webview:test",
+  });
+  assert.equal(owner.ok, true);
+  if (!owner.ok) return;
+
+  for (let index = 0; index < 3; index++) {
+    await stage(provider, "one.txt");
+  }
+
+  const busyInline = () =>
+    posts.filter((message) => message?.type === "inlineToast" && /上一个操作还在进行/.test(message.message));
+  const busyWarnings = () =>
+    stub.messages.filter((entry) => entry.level === "warn" && entry.text.includes("正在执行"));
+  assert.equal(busyInline().length, 1, "one sidebar toast for three clicks on the same owner");
+  assert.equal(busyWarnings().length, 1, "one editor warning for three clicks on the same owner");
+
+  // A new owner is a new operation, so its rejection is surfaced again.
+  provider.mutations.release(owner.owner);
+  const next = provider.mutations.tryAcquire({
+    action: "drop",
+    label: "删除 commit",
+    source: "webview:test",
+  });
+  assert.equal(next.ok, true);
+  await stage(provider, "one.txt");
+  assert.equal(busyInline().length, 2, "the new owner gets fresh feedback");
+  assert.equal(busyWarnings().length, 2, "the new owner gets one fresh warning");
+});
+
+test("a late older refresh result is discarded by the generation guard", async (t) => {
+  const harness = createHarness(t);
+  const { cwd, provider, locks, posts } = harness;
+  await seed(harness);
+
+  // Park only the first refresh body inside Git.
+  const aEntered = deferred();
+  const aGate = deferred();
+  const realCompute = locks.computePatchId.bind(locks);
+  let computeEntries = 0;
+  locks.computePatchId = async (repo: string, hash: string) => {
+    computeEntries += 1;
+    if (computeEntries === 1) {
+      aEntered.resolve();
+      await aGate.promise;
+    }
+    return realCompute(repo, hash);
+  };
+
+  posts.length = 0;
+  // Drive `refreshOnce` directly, bypassing the single-flight pump, because
+  // that pump makes two concurrent reads unreachable through `refresh()`. This
+  // is the defense-in-depth check: even then, an older generation's result
+  // must not be published.
+  const a = provider.refreshOnce();
+  await aEntered.promise;
+  // A read the new commit after A already captured its commit list.
+  commitFile(cwd, "three.txt", "three\n", "three");
+  const b = provider.refreshOnce();
+  await b;
+
+  const afterB = posts.filter((message) => message?.type === "state");
+  assert.equal(afterB.length, 1, "B published its state");
+  assert.equal(afterB[0].commits.length, 3, "B's snapshot has the new commit");
+
+  aGate.resolve();
+  await a;
+
+  const states = posts.filter((message) => message?.type === "state");
+  assert.equal(states.length, 1, "A's late result is dropped instead of overwriting B's");
+  assert.equal(states[0].commits.length, 3, "the published state is still B's snapshot");
 });

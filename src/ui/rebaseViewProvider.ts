@@ -131,6 +131,8 @@ import {
 const PENDING_STASH_KEY = "gitRebaseVisual.pendingStash";
 const PENDING_APPEND_KEY = "gitRebaseVisual.pendingAppend";
 let inlineToastSink: ((message: string, duration?: number) => void) | undefined;
+/** One busy-feedback pair per owner per window, so repeated clicks stay quiet. */
+const BUSY_FEEDBACK_WINDOW_MS = 2000;
 
 type PendingAppend = PendingAppendRecord;
 
@@ -177,6 +179,13 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   private refreshQueued = false;
   private refreshInFlight?: Promise<void>;
   private refreshGeneration = 0;
+  /**
+   * Repeated busy clicks against the same owner must not stack notifications.
+   * The id changes for every new operation, and the window is reset when an
+   * operation releases the lock, so a new owner always gets its own feedback.
+   */
+  private busyFeedbackOwnerId?: number;
+  private busyFeedbackAt = 0;
   /** Revision of the last fully published actionable commit snapshot. */
   private canonicalRevision = 0;
   /** Equality key for the current history/range/rebase/lock safety snapshot. */
@@ -403,8 +412,17 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * release the lock first; otherwise `refresh()` only queues it again.
    */
   private flushDeferredRefresh(): void {
+    // The operation that owned the lock has ended, so a future owner gets a
+    // fresh feedback window even if it somehow reused the same id.
+    this.resetBusyFeedback();
     if (!this.refreshQueued) return;
     void this.refresh();
+  }
+
+  /** Starts a new busy-feedback window for the next owner. */
+  private resetBusyFeedback(): void {
+    this.busyFeedbackOwnerId = undefined;
+    this.busyFeedbackAt = 0;
   }
 
   private async refreshOnce(): Promise<void> {
@@ -676,6 +694,17 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * a modal dialog.
    */
   private rejectBusy(rejection: MutationRejection): void {
+    const now = Date.now();
+    if (
+      this.busyFeedbackOwnerId === rejection.owner.id &&
+      now - this.busyFeedbackAt < BUSY_FEEDBACK_WINDOW_MS
+    ) {
+      // The user is clicking repeatedly against the same in-flight write. One
+      // pair of messages is enough; editor notifications otherwise stack.
+      return;
+    }
+    this.busyFeedbackOwnerId = rejection.owner.id;
+    this.busyFeedbackAt = now;
     this.post({
       type: "inlineToast",
       level: "warn",
@@ -718,7 +747,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     const reaped = this.mutations.reapSettled();
     if (reaped) {
       this.log("mutation", `回收已结束但未释放的锁 id=${reaped.id} action=${reaped.action}`);
-      this.refreshQueued = false;
+      // Do not clear `refreshQueued` here. It belongs to a refresh requested
+      // while the settled owner still looked busy; dropping it lost that
+      // refresh until the next 1.5 s poll. The read path below flushes it, and
+      // a mutation flushes it in its own finally.
     }
     const intent = webviewMessageIntent(m.type);
     const gate = mutationGateDecision(m.type, { busy: this.mutations.isBusy(), pausedRebase: false });
@@ -755,6 +787,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     await this.handleMessage(m);
+    // A read-only message has no mutation `finally`. If it reaped a settled
+    // owner whose release was lost, run the refresh that was queued while that
+    // owner still looked busy instead of waiting for the next poll.
+    this.flushDeferredRefresh();
   }
 
   /**
@@ -807,6 +843,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   public async forceReleaseMutationLock(): Promise<void> {
     const released = this.mutations.forceRelease();
     this.disarmWatchdog();
+    this.resetBusyFeedback();
     if (released) {
       this.log(
         "mutation",
