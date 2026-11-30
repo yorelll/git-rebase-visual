@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   DEFAULT_STALE_AFTER_MS,
   MutationLock,
+  busyInlineMessage,
   busyRejectionMessage,
   mutationActionLabel,
   shortSource,
@@ -57,6 +58,23 @@ test("a second mutation is rejected and the rejection names the current owner", 
   assert.match(message, /reorder/);
   assert.match(message, /12s/);
   assert.match(message, /强制解除/);
+});
+
+test("the sidebar-visible busy message is short and asks the user to wait", () => {
+  const time = clock();
+  const lock = new MutationLock({ now: time.now });
+  const first = lock.tryAcquire({ action: "stageFile", label: "暂存文件", source: "webview:worktree" });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  time.advance(3_000);
+  const rejection = lock.rejection(first.owner);
+  assert.ok(rejection);
+  const inline = busyInlineMessage(rejection);
+  assert.match(inline, /^上一个操作还在进行/);
+  assert.match(inline, /暂存文件/);
+  assert.match(inline, /stageFile/);
+  assert.match(inline, /请稍候/);
+  assert.doesNotMatch(inline, /强制解除/, "the inline half is a status note, not the recovery prompt");
 });
 
 test("release is owner-checked so a late finally cannot clear a newer owner", () => {

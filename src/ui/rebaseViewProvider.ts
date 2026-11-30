@@ -97,6 +97,8 @@ import { refreshFeedback } from "./refreshFeedbackPolicy";
 import {
   MutationLock,
   MutationOwner,
+  MutationRejection,
+  busyInlineMessage,
   busyRejectionMessage,
   mutationActionLabel,
   staleLockDiagnostic,
@@ -165,7 +167,15 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   /** Backoff state so a record that cannot resolve stops re-probing every poll. */
   private recoveryFailures = 0;
   private recoveryNotBefore = 0;
+  /**
+   * A refresh requested while it cannot run now: either the write lock is held
+   * (a mutation is in flight) or another refresh is already running. The
+   * single-flight loop re-runs once with the latest Git state, so requests
+   * coalesce instead of piling up and an older run can never overwrite a newer
+   * one.
+   */
   private refreshQueued = false;
+  private refreshInFlight?: Promise<void>;
   private refreshGeneration = 0;
   /** Revision of the last fully published actionable commit snapshot. */
   private canonicalRevision = 0;
@@ -306,11 +316,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       // release was lost must not block background refreshes forever.
       if (this.mutations.reapSettled()) {
         this.disarmWatchdog();
-        this.refreshQueued = false;
       }
-      if (this.mutations.isBusy()) {
-        this.refreshQueued = true;
-      } else if (this.view) {
+      // `refresh()` defers itself while a write owns the lock, so the poll no
+      // longer has to duplicate the busy decision (and can no longer lose a
+      // queued request by clearing it here).
+      if (this.view) {
         void this.refresh();
       }
     }, 400);
@@ -339,7 +349,65 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     if (feedback) toast("info", feedback);
   }
 
-  public async refresh(): Promise<void> {
+  /**
+   * Requests a state refresh.
+   *
+   * The write lock exists to serialize Git *writes*. A refresh is a dozen
+   * sequential Git reads (plus two patch-id calls per commit when locks exist),
+   * so running it under the lock used to keep the next user click rejected for
+   * the whole read window. A mutation that calls this after its write gets a
+   * deferred refresh instead; the mutation's release path starts it once the
+   * lock is gone.
+   *
+   * Refreshes are single-flight: a request that arrives while one runs is
+   * coalesced into one follow-up run, which reads the latest state. Two
+   * refreshes therefore never write the same state concurrently, and a refresh
+   * triggered by a write is always later than any refresh that started before
+   * that write.
+   */
+  public refresh(): Promise<void> {
+    if (this.mutations.isBusy()) {
+      this.refreshQueued = true;
+      return Promise.resolve();
+    }
+    return this.pumpRefreshes();
+  }
+
+  /** Runs queued refreshes one at a time, newest request wins. */
+  private pumpRefreshes(): Promise<void> {
+    if (this.refreshInFlight) {
+      this.refreshQueued = true;
+      return this.refreshInFlight;
+    }
+    const loop = (async () => {
+      try {
+        do {
+          this.refreshQueued = false;
+          await this.refreshOnce();
+        } while (this.refreshQueued && !this.mutations.isBusy());
+      } finally {
+        this.refreshInFlight = undefined;
+      }
+      // A request that arrived as the loop exited, or while a write held the
+      // lock, is started now that the loop slot is free.
+      if (this.refreshQueued && !this.mutations.isBusy()) {
+        await this.pumpRefreshes();
+      }
+    })();
+    this.refreshInFlight = loop;
+    return loop;
+  }
+
+  /**
+   * Starts the refresh requested while the write lock was held. Callers must
+   * release the lock first; otherwise `refresh()` only queues it again.
+   */
+  private flushDeferredRefresh(): void {
+    if (!this.refreshQueued) return;
+    void this.refresh();
+  }
+
+  private async refreshOnce(): Promise<void> {
     const generation = ++this.refreshGeneration;
     const isCurrent = () => generation === this.refreshGeneration;
     const postCurrent = (msg: any) => {
@@ -598,6 +666,25 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     this.post({ type: "inlineToast", level: "success", message, duration });
   }
 
+  /**
+   * Surfaces a busy rejection where the user is actually looking.
+   *
+   * The editor warning names the owner and the recovery command, but it is a
+   * separate notification surface; the click that was dropped is in the
+   * sidebar, so the sidebar must say why nothing moved. This reuses the
+   * existing `inlineToast` channel (the webview already renders it) rather than
+   * a modal dialog.
+   */
+  private rejectBusy(rejection: MutationRejection): void {
+    this.post({
+      type: "inlineToast",
+      level: "warn",
+      message: busyInlineMessage(rejection),
+      duration: 4000,
+    });
+    void vscode.window.showWarningMessage(busyRejectionMessage(rejection));
+  }
+
   private isCurrentCommitHash(value: unknown): value is string {
     return (
       typeof value === "string" &&
@@ -637,10 +724,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     const gate = mutationGateDecision(m.type, { busy: this.mutations.isBusy(), pausedRebase: false });
     if (gate.kind === "busy") {
       const rejection = this.mutations.rejection(this.mutations.current());
-      if (rejection) {
-        // Keep the message actionable but short: name the owner, not the queue.
-        toast("warn", busyRejectionMessage(rejection));
-      }
+      if (rejection) this.rejectBusy(rejection);
       return;
     }
     if (intent === "mutation") {
@@ -652,7 +736,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       if (!acquired.ok) {
         // A concurrent message raced us between the gate and acquisition.
         const rejection = this.mutations.rejection(acquired.owner);
-        if (rejection) toast("warn", busyRejectionMessage(rejection));
+        if (rejection) this.rejectBusy(rejection);
         return;
       }
       this.armWatchdog(acquired.owner);
@@ -660,12 +744,13 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         await this.handleMessage(m);
       } finally {
         this.mutations.markSettled(acquired.owner);
+        // The write is done: release first, then refresh. `handleMessage` and
+        // its handlers call `refresh()` after writing; while the lock is held
+        // that call only queues, so the read-heavy refresh never extends the
+        // window in which the user's next click is rejected as busy.
         this.mutations.release(acquired.owner);
         this.disarmWatchdog(acquired.owner);
-        if (this.refreshQueued) {
-          this.refreshQueued = false;
-          void this.refresh();
-        }
+        this.flushDeferredRefresh();
       }
       return;
     }
@@ -1607,6 +1692,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       this.mutations.markSettled(acquired.owner);
       this.mutations.release(acquired.owner);
       this.disarmWatchdog(acquired.owner);
+      // A poll that landed while recovery owned the lock was deferred; start it
+      // now instead of waiting for the next 1.5 s tick.
+      this.flushDeferredRefresh();
     }
   }
 
@@ -3102,7 +3190,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     });
     if (!acquired.ok) {
       const rejection = this.mutations.rejection(acquired.owner);
-      if (rejection) toast("warn", busyRejectionMessage(rejection));
+      if (rejection) this.rejectBusy(rejection);
       return;
     }
     this.armWatchdog(acquired.owner);
@@ -3118,12 +3206,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       await this.refresh();
     } finally {
       this.mutations.markSettled(acquired.owner);
+      // Release before the post-push refresh, exactly like onMessage.
       this.mutations.release(acquired.owner);
       this.disarmWatchdog(acquired.owner);
-      if (this.refreshQueued) {
-        this.refreshQueued = false;
-        void this.refresh();
-      }
+      this.flushDeferredRefresh();
     }
   }
 

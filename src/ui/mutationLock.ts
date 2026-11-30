@@ -205,6 +205,19 @@ export function busyRejectionMessage(rejection: MutationRejection): string {
 }
 
 /**
+ * Sidebar-visible form of a busy rejection.
+ *
+ * The editor notification (`busyRejectionMessage`) is actionable but easy to
+ * miss while the user is clicking inside the webview: the click is dropped and
+ * the commit list does not move, which reads as "the click did nothing". This
+ * shorter sentence is posted through the inline toast channel, which sits in
+ * the panel the user is actually watching.
+ */
+export function busyInlineMessage(rejection: MutationRejection): string {
+  return `上一个操作还在进行（${rejection.description}），请稍候。`;
+}
+
+/**
  * Watchdog message: names the owner, states the elapsed time, and offers the
  * recovery action without implying the Git state is known to be broken.
  */
