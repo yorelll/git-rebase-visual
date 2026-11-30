@@ -43,6 +43,43 @@ The project keeps external versioned code-review reports and project responses s
   5. final verification commands and results.
 - Mark checkboxes `[x]` only for findings actually fixed and verified. Retain `[ ]` for deferred or rejected items and write the reason directly below.
 
+### UI 设计约束（0.9.x 经验总结）
+
+这个侧边栏是**高频 IDE 界面**，不是营销页。以下约束来自 0.9.0–0.9.2 的修复与独立评审，新增 UI 默认必须遵守；确有例外时在提交信息里写明理由。
+
+**动效**
+- 默认不加。允许的只有：按钮按压 `scale(0.97)`、浮层从触发点生长（150/125ms）、toast 与横幅淡入（180/150ms）。
+- **禁止给列表行加入场动画**：`renderList()`/`renderChanges()` 每次选择都 `innerHTML=""` 重建，动画会随每次点击重播。
+- **键盘触发的浮层不播动画**（每天上百次，延迟会被感知为卡顿）；tooltip 首次延迟 400ms、同一列表内后续相邻行立即出现。
+- 不使用 `@starting-style`：`engines.vscode ^1.85` 对应 Chromium 114，该特性需要 117。显隐切换用 `animation`，属性渐变用 `transition`。
+
+**布局稳定性**
+- 会显隐的条/浮层不要参与文档流，或预留固定高度——`#direction` 曾因此在拖拽起手时把整个列表顶下 24px。
+- 拖拽插入线用 `inset box-shadow`，不要用 `border`：content-box 下 `border-top` 会改变行高，拖拽时下方所有行跳动。
+- 浮层 `transform-origin` 取触发点，不用默认 center（modal 除外）。
+
+**颜色与对比度**
+- 只用 `--vscode-*`，并优先**成对 token**：`badge-foreground` 配 `badge-background`、`button-foreground` 配 `button-background`、`gitDecoration.*` 配文件状态、`list-activeSelectionForeground` 配选中底色。
+- 前景与背景同色时（如 primary 焦点环）必须换 token 或改画到内侧，不能以"能看见"收尾。
+- 门槛：正文 4.5:1；焦点指示器与图标 3:1。祖先 `opacity` 必须乘进有效对比度再判定。
+
+**焦点与键盘**
+- 任何 `innerHTML` 重建前捕获焦点身份（`data-hash` / `data-path`+`group` / `data-action`），重建后恢复；`document.hasFocus()` 为假时不抢焦点。
+- **fallback 永不落到 `.danger-btn`**：Continue 因冲突变 disabled 时曾自动聚焦 `Skip（丢弃 patch）`，再按一次 Enter 就可能丢 commit。
+- 禁用项用 `aria-disabled` 而非原生 `disabled`，否则禁用理由读不到、焦点循环也会跳过它。
+
+**语义**
+- `listbox` 内只能有 `option`/`group`；用 roving tabindex + `↑/↓/Home/End`；`aria-multiselectable` 必须与真实多选行为一致。
+- 播报的数量必须是**当前可达**的数量：折叠或过滤后不能仍说"共 8 项"（读屏器读 `option` 的 name，不是 `listbox` 的 label）。
+
+**宿主与刷新**
+- 写锁不得跨越 `refresh()`：写完成后先释放锁再刷新，刷新单飞并 latest-wins。
+- busy 拒绝必须在侧栏可见，不能只发编辑器 warning。
+
+**验证方式**
+- 视觉结论要有真实渲染 + 计算样式 + 像素 diff；新增测试必须能在修复前的提交上失败。
+- 先排除工具伪影再下产品结论（例如未求值的模板字面量会让 `\\n` 变成字面量、`getComputedStyle` 对 `::-webkit-search-cancel-button` 恒返回 UA 值）。
+
 ### Documentation consistency
 
 - When review-related docs are renamed, update links in `docs/`, `README.md`, `RELEASE.md`, and other project documentation in the same change.
