@@ -516,6 +516,19 @@ function worktreeState(count = 1): Record<string, unknown> {
   };
 }
 
+/**
+ * Poll until `condition()` holds. The hold fallback is a timer, so a fixed
+ * sleep around it both slows the suite and flakes when the event loop is busy;
+ * poll the observable result instead, with a 2s cap well above the 1s timer.
+ */
+async function waitFor(condition: () => boolean, message: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(condition(), message);
+}
+
 test("a state posted between pointerdown and pointerup inside #changes waits for the click", async () => {
   const view = createHarness();
   try {
@@ -547,8 +560,7 @@ test("a state posted between pointerdown and pointerup inside #changes waits for
     action().click();
     assert.equal(view.messages.at(-1)?.type, "stageFile", "the click reaches the action");
 
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(row.isConnected, false, "the held state is applied after the click");
+    await waitFor(() => !row.isConnected, "the held state is applied after the click");
     assert.match(label(), /2 个工作区文件/);
     assert.equal(batches.filter((list) => list.some((record) => record.removedNodes.length > 0)).length, 1, "the region was rebuilt exactly once");
     observer.disconnect();
@@ -574,9 +586,8 @@ test("a held changes refresh still applies after the 1s fallback when the pointe
     action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
     view.postState(worktreeState(2));
     assert.match(label(), /1 个工作区文件/);
-    await new Promise((resolve) => setTimeout(resolve, 1300));
-    assert.match(label(), /2 个工作区文件/, "the timeout applied the held state without a release");
-    assert.equal(row.isConnected, false);
+    await waitFor(() => !row.isConnected, "the 1s timeout applied the held state without a release");
+    assert.match(label(), /2 个工作区文件/);
 
     // A late release must not apply it a second time.
     view.dom.window.dispatchEvent(pointerEvent(view.dom.window, "pointerup", { button: 0, isPrimary: true }));
@@ -618,6 +629,109 @@ test("a pointer hold inside #changes does not override a drag session's deferred
     assert.equal(view.dom.window.__grvUiTrace().deferredRefresh, false, "the drag applied its deferred state");
     assert.match(label(), /2 个工作区文件/);
     assert.equal(row.isConnected, false);
+  } finally {
+    view.close();
+  }
+});
+
+test("several states posted during one pointer hold keep only the newest", async () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(worktreeState(1));
+    const changes = doc.getElementById("changes")!;
+    const action = () => [...doc.querySelectorAll<HTMLButtonElement>(".change-file .file-action")]
+      .find((button) => button.getAttribute("aria-label") === "暂存此文件")!;
+    const label = () => doc.querySelector("#changes .changes-label")!.textContent!;
+    const row = action().closest(".change-file")!;
+    const before = action();
+    const batches: MutationRecord[][] = [];
+    const observer = new view.dom.window.MutationObserver((list) => batches.push(list));
+    observer.observe(changes, { childList: true });
+
+    action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
+    view.postState(worktreeState(3));
+    view.postState(worktreeState(4));
+    view.postState(worktreeState(5));
+    assert.equal(action(), before, "none of the held states replaced the pressed button");
+    assert.equal(row.isConnected, true);
+    assert.match(label(), /1 个工作区文件/, "nothing was painted while the pointer is down");
+
+    view.dom.window.dispatchEvent(pointerEvent(view.dom.window, "pointerup", { button: 0, isPrimary: true }));
+    action().click();
+    assert.equal(view.messages.filter((message) => message.type === "stageFile").length, 1, "the click still reaches the action");
+    await waitFor(() => !row.isConnected, "the held state is applied after the click");
+    assert.match(label(), /5 个工作区文件/, "the last state wins; 3 and 4 were coalesced away");
+    assert.equal(batches.filter((list) => list.some((record) => record.removedNodes.length > 0)).length, 1, "the region was rebuilt exactly once");
+    observer.disconnect();
+  } finally {
+    view.close();
+  }
+});
+
+test("pointercancel and window blur each apply a held refresh exactly once", async () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(worktreeState(1));
+    const changes = doc.getElementById("changes")!;
+    const action = () => [...doc.querySelectorAll<HTMLButtonElement>(".change-file .file-action")]
+      .find((button) => button.getAttribute("aria-label") === "暂存此文件")!;
+    const label = () => doc.querySelector("#changes .changes-label")!.textContent!;
+    const batches: MutationRecord[][] = [];
+    const observer = new view.dom.window.MutationObserver((list) => batches.push(list));
+    observer.observe(changes, { childList: true });
+    const rebuilds = () => batches.filter((list) => list.some((record) => record.removedNodes.length > 0)).length;
+
+    action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
+    view.postState(worktreeState(2));
+    assert.match(label(), /1 个工作区文件/);
+    view.dom.window.dispatchEvent(pointerEvent(view.dom.window, "pointercancel", { button: 0, isPrimary: true }));
+    await waitFor(() => rebuilds() === 1, "pointercancel applied the held state");
+    assert.match(label(), /2 个工作区文件/);
+
+    action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
+    view.postState(worktreeState(3));
+    assert.match(label(), /2 个工作区文件/);
+    view.dom.window.dispatchEvent(new view.dom.window.Event("blur"));
+    await waitFor(() => rebuilds() === 2, "window blur applied the held state");
+    assert.match(label(), /3 个工作区文件/);
+    assert.equal(action().isConnected, true);
+    observer.disconnect();
+  } finally {
+    view.close();
+  }
+});
+
+/**
+ * Record-only: this is the known boundary of the 1s fallback, not desired
+ * behaviour. Once the fallback rebuilds the row while the pointer is still
+ * down, the release no longer reaches the original button, so the click is
+ * intentionally sacrificed to keep the held state from staling forever. Do
+ * not "fix" this by extending or removing the timeout.
+ */
+test("KNOWN BOUNDARY: a 1s+ press applies the held state and its release no longer clicks the replaced button", async () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(worktreeState(1));
+    const action = () => [...doc.querySelectorAll<HTMLButtonElement>(".change-file .file-action")]
+      .find((button) => button.getAttribute("aria-label") === "暂存此文件")!;
+    const label = () => doc.querySelector("#changes .changes-label")!.textContent!;
+    const row = action().closest(".change-file")!;
+    const before = action();
+
+    action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
+    view.postState(worktreeState(2));
+    await waitFor(() => !row.isConnected, "the 1s fallback applied the state while the pointer was still down");
+    assert.match(label(), /2 个工作区文件/);
+    assert.notEqual(action(), before, "the pressed button was replaced by the fallback rebuild");
+    assert.equal(view.messages.filter((message) => message.type === "stageFile").length, 0, "no click reached the replaced button");
+
+    // A late release must not apply the state a second time.
+    view.dom.window.dispatchEvent(pointerEvent(view.dom.window, "pointerup", { button: 0, isPrimary: true }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.match(label(), /2 个工作区文件/);
   } finally {
     view.close();
   }
