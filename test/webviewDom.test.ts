@@ -502,6 +502,127 @@ test("actual webview worktree rows expose paths at rest and route file and secti
   }
 });
 
+function worktreeState(count = 1): Record<string, unknown> {
+  return {
+    ...state([a], 7),
+    hasStaged: true,
+    hasUnstaged: true,
+    stagedCount: 1,
+    unstagedCount: count,
+    changes: [
+      { path: "src/staged.ts", staged: true, unstaged: false, indexKind: "add", conflicted: false },
+      { path: "src/working.ts", staged: false, unstaged: true, worktreeKind: "modify", conflicted: false },
+    ],
+  };
+}
+
+test("a state posted between pointerdown and pointerup inside #changes waits for the click", async () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(worktreeState());
+    const changes = doc.getElementById("changes")!;
+    const action = () => [...doc.querySelectorAll<HTMLButtonElement>(".change-file .file-action")]
+      .find((button) => button.getAttribute("aria-label") === "暂存此文件")!;
+    const row = action().closest(".change-file")!;
+    const label = () => doc.querySelector("#changes .changes-label")!.textContent!;
+    assert.match(label(), /1 个工作区文件/);
+    const batches: MutationRecord[][] = [];
+    const observer = new view.dom.window.MutationObserver((list) => batches.push(list));
+    observer.observe(changes, { childList: true });
+    const before = action();
+
+    action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
+    // The counter moved, so changesRenderKey() changed: without the hold this
+    // would replace every row immediately.
+    view.postState(worktreeState(2));
+    assert.equal(action(), before, "the pressed button survives the held state");
+    assert.equal(row.isConnected, true);
+    assert.match(label(), /1 个工作区文件/, "the held state is not painted while the pointer is down");
+
+    // The browser dispatches pointerup and then click in the same task; the
+    // release flush is a 0ms timer, so the click still reaches this button.
+    view.dom.window.dispatchEvent(pointerEvent(view.dom.window, "pointerup", { button: 0, isPrimary: true }));
+    assert.equal(action(), before, "pointerup itself does not rebuild before the click");
+    action().click();
+    assert.equal(view.messages.at(-1)?.type, "stageFile", "the click reaches the action");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(row.isConnected, false, "the held state is applied after the click");
+    assert.match(label(), /2 个工作区文件/);
+    assert.equal(batches.filter((list) => list.some((record) => record.removedNodes.length > 0)).length, 1, "the region was rebuilt exactly once");
+    observer.disconnect();
+  } finally {
+    view.close();
+  }
+});
+
+test("a held changes refresh still applies after the 1s fallback when the pointer never releases", async () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(worktreeState());
+    const changes = doc.getElementById("changes")!;
+    const action = () => [...doc.querySelectorAll<HTMLButtonElement>(".change-file .file-action")]
+      .find((button) => button.getAttribute("aria-label") === "暂存此文件")!;
+    const row = action().closest(".change-file")!;
+    const label = () => doc.querySelector("#changes .changes-label")!.textContent!;
+    const batches: MutationRecord[][] = [];
+    const observer = new view.dom.window.MutationObserver((list) => batches.push(list));
+    observer.observe(changes, { childList: true });
+
+    action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
+    view.postState(worktreeState(2));
+    assert.match(label(), /1 个工作区文件/);
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    assert.match(label(), /2 个工作区文件/, "the timeout applied the held state without a release");
+    assert.equal(row.isConnected, false);
+
+    // A late release must not apply it a second time.
+    view.dom.window.dispatchEvent(pointerEvent(view.dom.window, "pointerup", { button: 0, isPrimary: true }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(batches.filter((list) => list.some((record) => record.removedNodes.length > 0)).length, 1);
+    observer.disconnect();
+  } finally {
+    view.close();
+  }
+});
+
+test("a pointer hold inside #changes does not override a drag session's deferred refresh", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(worktreeState());
+    const action = () => [...doc.querySelectorAll<HTMLButtonElement>(".change-file .file-action")]
+      .find((button) => button.getAttribute("aria-label") === "暂存此文件")!;
+    const label = () => doc.querySelector("#changes .changes-label")!.textContent!;
+    const row = action().closest(".change-file")!;
+    const before = action();
+
+    // Start a real pointer drag on the only commit's grip.
+    const grip = view.row(a).querySelector(".grip") as HTMLElement;
+    const target = view.row(a);
+    Object.defineProperty(doc, "elementFromPoint", { configurable: true, value: () => target });
+    Object.defineProperty(target, "getBoundingClientRect", { configurable: true, value: () => ({ top: 10, height: 20 }) });
+    grip.dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { pointerId: 4, clientY: 0 }));
+
+    // A press inside #changes is also held, but the drag owns the refresh.
+    action().dispatchEvent(pointerEvent(view.dom.window, "pointerdown", { button: 0, isPrimary: true }));
+    view.postState(worktreeState(2));
+    assert.equal(view.dom.window.__grvUiTrace().deferredRefresh, true, "the drag receives the state");
+    assert.equal(row.isConnected, true, "nothing rebuilt during the drag");
+    assert.equal(action(), before);
+    assert.match(label(), /1 个工作区文件/);
+
+    grip.dispatchEvent(pointerEvent(view.dom.window, "pointerup", { pointerId: 4, clientY: 0 }));
+    assert.equal(view.dom.window.__grvUiTrace().deferredRefresh, false, "the drag applied its deferred state");
+    assert.match(label(), /2 个工作区文件/);
+    assert.equal(row.isConnected, false);
+  } finally {
+    view.close();
+  }
+});
+
 /**
  * The user asked for AI-generated commit messages in exactly two places:
  *

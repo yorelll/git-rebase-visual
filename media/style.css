@@ -190,14 +190,15 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   gap: 1px;
   margin-left: auto;
   padding-left: 4px;
+  /* Opacity alone hides the controls. `pointer-events` must not follow hover:
+     a cold press at the hidden + arrives before :hover turns it on, so the
+     browser hit-tests the header and the click never reaches the button. */
   opacity: 0;
-  pointer-events: none;
 }
 
 .file-group-header:hover .file-group-actions,
 .file-group-header:focus-within .file-group-actions {
   opacity: 1;
-  pointer-events: auto;
 }
 
 .change-file {
@@ -272,12 +273,19 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   padding-left: 7px;
   transform: translateY(-50%);
   opacity: 0;
+  /* The strip spans the file name and paints a gradient over it. Keep the
+     container transparent to hit-testing so its padding and the 2px gap fall
+     through to `.file-open`; each button below re-enables events. Visibility
+     is opacity-only — toggling `pointer-events` with :hover made a cold press
+     at the (still hidden) button hit `.file-path` instead. */
   pointer-events: none;
   background: linear-gradient(90deg, transparent, var(--vscode-list-hoverBackground) 18%, var(--vscode-list-hoverBackground));
 }
-.change-file:hover .file-actions, .change-file:focus-within .file-actions { opacity: 1; pointer-events: auto; }
-.file-action { min-width: 21px; padding: 1px 4px; font: 12px var(--vscode-editor-font-family, monospace); }
-@media (hover: none) { .file-actions, .file-group-actions { opacity: 1; pointer-events: auto; } }
+.change-file:hover .file-actions, .change-file:focus-within .file-actions { opacity: 1; }
+/* The button itself must be hit-testable even while the strip is at opacity:0:
+   that press is what reveals the row in the first place. */
+.file-action { min-width: 21px; padding: 1px 4px; font: 12px var(--vscode-editor-font-family, monospace); pointer-events: auto; }
+@media (hover: none) { .file-actions, .file-group-actions { opacity: 1; } }
 
 .direction,
 .timeline-end {

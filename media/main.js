@@ -51,6 +51,15 @@
   let menuScrollCloseCount = 0;
   let searchFocus = null;
   let deferredState = null;
+  // A primary press inside #changes may still be released over the action it
+  // pressed. A state whose changes key moved rebuilds every row in that window,
+  // and the browser then cannot deliver a click to the removed button. Hold the
+  // newest state until after the click, with pointerup/pointercancel/blur and a
+  // 1s timeout as the release points. A drag keeps using `deferredState`: it
+  // starts on #list, and its session outranks a pointer hold.
+  let pointerDownInChanges = false;
+  let pointerDeferredState = null;
+  let pointerDeferTimer = null;
   let tipTimer = null;
   let tipHideTimer = null;
   let tipHash = null;
@@ -1047,6 +1056,39 @@
   }
   function isAfter(event, target) { const r = target.getBoundingClientRect(); return event.clientY > r.top + r.height / 2; }
   function clearDropMarkers() { document.querySelectorAll(".commit.drop-before,.commit.drop-after,.locked-run.drop-before,.locked-run.drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after")); }
+  // Host state application shared by the live message handler and the pointer
+  // hold. The signature guard is what makes an identical 1.5s poll a no-op.
+  function applyStateMessage(next) {
+    const signature = stateSignature(next);
+    if (signature !== null && signature === lastStateSignature) return;
+    lastStateSignature = signature;
+    state = next;
+    render();
+  }
+  function applyPointerDeferredState() {
+    if (!pointerDeferredState) return;
+    const next = pointerDeferredState;
+    pointerDeferredState = null;
+    // A drag session outranks a pointer hold; hand the newest state to the
+    // existing deferred-refresh path so its revision guard is preserved.
+    if (drag) { deferredState = next; return; }
+    applyStateMessage(next);
+  }
+  function flushPointerHold() {
+    if (pointerDeferTimer) { clearTimeout(pointerDeferTimer); pointerDeferTimer = null; }
+    pointerDownInChanges = false;
+    applyPointerDeferredState();
+  }
+  function schedulePointerHoldTimeout() {
+    if (pointerDeferTimer) return;
+    // The fallback still applies the newest state within 1s, then ends the
+    // hold so a lost release cannot delay every later poll indefinitely.
+    pointerDeferTimer = setTimeout(() => {
+      pointerDeferTimer = null;
+      pointerDownInChanges = false;
+      applyPointerDeferredState();
+    }, 1000);
+  }
   function applyDeferredState() {
     if (!deferredState) return;
     state = deferredState;
@@ -1252,6 +1294,19 @@
       if (event.key === " " || event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "Enter" || (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown"))) event.stopPropagation();
     }
   }, true);
+  // A primary press inside the changes region holds the next refresh until the
+  // click has been delivered. `pointerup` flushes on a 0ms timer: the browser
+  // dispatches `click` synchronously after pointerup/mouseup, in the same task,
+  // so a synchronous render here would recreate the very node the click needs.
+  // `pointercancel` and window `blur` have no click to wait for.
+  changesEl.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    pointerDownInChanges = true;
+    schedulePointerHoldTimeout();
+  }, true);
+  window.addEventListener("pointerup", () => { if (pointerDownInChanges) setTimeout(flushPointerHold, 0); }, true);
+  window.addEventListener("pointercancel", flushPointerHold, true);
+  window.addEventListener("blur", flushPointerHold);
   window.addEventListener("message", (event) => {
     const m = event.data;
     if (m.type === "state") {
@@ -1262,13 +1317,14 @@
       // A refresh must not destroy a native or pointer drag session. It is
       // applied after the shared session ends, preserving its revision guard.
       if (drag) { deferredState = m; return; }
+      // A row pressed inside #changes owns the DOM until it is released: the
+      // browser has not dispatched the click yet, and replacing the button now
+      // would turn that click into a no-op. Keep only the newest state.
+      if (pointerDownInChanges) { pointerDeferredState = m; schedulePointerHoldTimeout(); return; }
       // The 1.5s status poll usually resends the same state. Rebuilding the
       // same DOM would churn the aria-live regions for no reason; skip the
       // whole render when nothing the webview consumes has changed.
-      const signature = stateSignature(m);
-      if (signature !== null && signature === lastStateSignature) return;
-      lastStateSignature = signature;
-      state = m; render();
+      applyStateMessage(m);
     } else if (m.type === "recoveryNotice") {
       // Dismissal applied without a full refresh, so a drag session in progress
       // is never disturbed by hiding the banner.
