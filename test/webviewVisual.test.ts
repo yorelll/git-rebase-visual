@@ -299,6 +299,22 @@ test("compose fields have programmatic labels and their labels focus them", () =
 });
 
 // ---------------------------------------------------------------- N7: error
+// ------------------------------------------------------- batch E1: clear/state
+test("the clear control is a compact icon and the state lane uses the UI font", () => {
+  // A bare × in the shared `.btn` box would still measure 27×23 because of the
+  // 3px/10px padding; the override has to keep the glyph a small square.
+  assert.equal(declaration(".btn.clear-filter", "min-width"), "21px", "the icon has a 21px minimum");
+  assert.equal(declaration(".btn.clear-filter", "padding"), "1px 6px", "the icon is not a wide pill");
+  assert.equal(declaration(".btn.clear-filter", "font-size"), "14px", "the glyph is readable at icon size");
+  assert.equal(declaration(".btn.clear-filter", "line-height"), "1.2", "the icon box stays compact vertically");
+
+  // The editor font inks `M` at ~6px; VS Code's SCM badge uses the UI font at
+  // ~11.7px/600 (~10.8px). The 13px lane stays, so the column cannot shift.
+  assert.equal(declaration(".change-file .file-state", "font"), "600 11.5px var(--vscode-font-family)", "the badge uses the UI font");
+  assert.equal(declaration(".change-file .file-state", "width"), "13px", "the lane width is unchanged");
+  assert.equal(declaration(".change-file .file-state", "opacity"), undefined, "the badge is not dimmed");
+});
+
 test("compose error copy meets AA while red stays on the border", () => {
   const document = new JSDOM(composeDocument(), { runScripts: "outside-only", url: "https://compose.test/" });
   try {

@@ -288,7 +288,7 @@
 
   function button(label, onClick, options = {}) {
     const b = document.createElement("button");
-    b.type = "button"; b.className = "btn" + (options.primary ? " primary" : "") + (options.danger ? " danger-btn" : "");
+    b.type = "button"; b.className = "btn" + (options.primary ? " primary" : "") + (options.danger ? " danger-btn" : "") + (options.className ? " " + options.className : "");
     b.textContent = label; b.disabled = !!options.disabled; b.title = options.title || "";
     // An icon-only button's text content is a symbol, so `textContent` is a
     // useless accessible name. `ariaLabel` carries the spoken action; `title`
@@ -703,7 +703,9 @@
     });
     controls.appendChild(search);
     const count = document.createElement("span"); count.className = "selection-count"; count.textContent = `${visible.length} / ${state.commits.length}`; controls.appendChild(count);
-    if (filterText) controls.appendChild(button("清除", () => { filterText = ""; persistUi(); renderList(); listEl.querySelector(".commit-search")?.focus(); }, { action: "clear-filter" }));
+    // An icon-only button keeps its spoken name in `ariaLabel`/`title`; `×`
+    // alone would be read as the literal character by a screen reader.
+    if (filterText) controls.appendChild(button("×", () => { filterText = ""; persistUi(); renderList(); listEl.querySelector(".commit-search")?.focus(); }, { action: "clear-filter", className: "clear-filter", title: "清除搜索", ariaLabel: "清除搜索" }));
     listEl.appendChild(controls);
     const top = document.createElement("div"); top.className = "timeline-end"; top.textContent = "↑ Base / 较早"; listEl.appendChild(top);
     // Options (and collapsed locked-run groups) live in their own listbox.

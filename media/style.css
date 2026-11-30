@@ -248,7 +248,11 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
 .change-file .file-state {
   flex: 0 0 13px;
   width: 13px;
-  font: 700 11px var(--vscode-editor-font-family, monospace);
+  /* The editor font is narrow: `M` inks only ~6px at 11px/700. VS Code's own
+     SCM badge uses the UI font at ~11.7px/600 (~10.8px), so the state letter
+     reads as a badge instead of a stray tick while the 13px lane keeps the
+     column aligned. The gitDecoration colour tokens stay as they are. */
+  font: 600 11.5px var(--vscode-font-family);
   text-align: center;
 }
 .change-file .file-state-modify { color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--vscode-editorWarning-foreground)); }
@@ -822,6 +826,16 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
 
 .btn:active:not(:disabled) {
   transform: scale(0.97);
+}
+
+/* The filter's clear control is a single ×, not the two-character 清除 label:
+   the shared 3px/10px padding would keep painting a 27×23 pill around it. The
+   glyph is still a normal `.btn`, so hover/focus/active states are unchanged. */
+.btn.clear-filter {
+  min-width: 21px;
+  padding: 1px 6px;
+  font-size: 14px;
+  line-height: 1.2;
 }
 
 .btn.primary {

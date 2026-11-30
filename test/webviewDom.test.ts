@@ -230,8 +230,14 @@ test("the direction row states why reordering is unavailable instead of promisin
     assert.match(direction().textContent ?? "", /过滤中无法重排/, "an active filter stops claiming drag is available");
     assert.equal(direction().getAttribute("aria-live"), "off", "the unavailable copy is not a live announcement");
 
-    const clear = [...doc.querySelectorAll<HTMLButtonElement>("#list button")].find((b) => b.textContent === "清除");
+    const clear = doc.querySelector<HTMLButtonElement>('#list button[data-action="clear-filter"]');
     assert.ok(clear, "the filter renders a clear button");
+    // The visible label is now the × glyph, so the spoken name has to come
+    // from aria-label/title rather than textContent.
+    assert.equal(clear!.textContent, "×", "the clear control renders as an icon");
+    assert.equal(clear!.getAttribute("aria-label"), "清除搜索", "the icon has a spoken name");
+    assert.equal(clear!.title, "清除搜索", "the icon has a pointer tooltip");
+    assert.ok(clear!.classList.contains("clear-filter"), "the icon gets the compact-button class");
     clear!.click();
     assert.match(direction().textContent ?? "", /拖动 ⋮⋮ 重排/, "clearing the filter restores the actionable hint");
 
@@ -263,7 +269,7 @@ test("an empty timeline never points at the filter controls it does not render",
     assert.match(direction().textContent ?? "", /没有可重排的 commit/, "an empty timeline wins over the stale filter copy");
     assert.doesNotMatch(direction().textContent ?? "", /清空搜索后可用/, "the copy does not point at a missing clear button");
     assert.equal(doc.querySelector("#list .commit-search"), null, "the empty list really renders no search input");
-    assert.equal([...doc.querySelectorAll("#list button")].some((b) => b.textContent === "清除"), false, "and no clear button");
+    assert.equal(doc.querySelector('#list button[data-action="clear-filter"]'), null, "and no clear button");
   } finally {
     view.close();
   }
