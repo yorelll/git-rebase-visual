@@ -371,6 +371,49 @@ test("repeated busy clicks produce one inline toast and one warning per owner", 
   assert.equal(busyWarnings().length, 2, "the new owner gets one fresh warning");
 });
 
+test("a read-only message between busy clicks does not reset the feedback window", async (t) => {
+  const harness = createHarness(t);
+  const { provider, posts } = harness;
+  await seed(harness, { lock: false });
+  stub.messages.length = 0;
+  posts.length = 0;
+
+  const owner = provider.mutations.tryAcquire({
+    action: "rebaseTo",
+    label: "停靠变基",
+    source: "webview:test",
+  });
+  assert.equal(owner.ok, true);
+  if (!owner.ok) return;
+
+  const busyInline = () =>
+    posts.filter((message) => message?.type === "inlineToast" && /上一个操作还在进行/.test(message.message));
+  const busyWarnings = () =>
+    stub.messages.filter((entry) => entry.level === "warn" && entry.text.includes("正在执行"));
+
+  await stage(provider, "one.txt");
+  // Hovering a commit or copying a message is read-only, but it passes through
+  // the same deferred-refresh tail. It must not re-arm the same owner's window.
+  await provider.onMessage({ type: "copyText", text: "x", source: "webview:test" });
+  await stage(provider, "one.txt");
+  await stage(provider, "one.txt");
+
+  assert.equal(busyInline().length, 1, "the read message did not re-arm the sidebar toast");
+  assert.equal(busyWarnings().length, 1, "the read message did not re-arm the editor warning");
+
+  // A genuinely new operation still gets its own feedback.
+  provider.mutations.release(owner.owner);
+  const next = provider.mutations.tryAcquire({
+    action: "drop",
+    label: "删除 commit",
+    source: "webview:test",
+  });
+  assert.equal(next.ok, true);
+  await stage(provider, "one.txt");
+  assert.equal(busyInline().length, 2, "the new owner gets fresh feedback");
+  assert.equal(busyWarnings().length, 2, "the new owner gets one fresh warning");
+});
+
 test("a late older refresh result is discarded by the generation guard", async (t) => {
   const harness = createHarness(t);
   const { cwd, provider, locks, posts } = harness;

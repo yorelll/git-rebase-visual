@@ -325,6 +325,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       // release was lost must not block background refreshes forever.
       if (this.mutations.reapSettled()) {
         this.disarmWatchdog();
+        // A reaped owner is a finished operation: the next owner gets its own
+        // busy-feedback window.
+        this.resetBusyFeedback();
       }
       // `refresh()` defers itself while a write owns the lock, so the poll no
       // longer has to duplicate the busy decision (and can no longer lose a
@@ -412,9 +415,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * release the lock first; otherwise `refresh()` only queues it again.
    */
   private flushDeferredRefresh(): void {
-    // The operation that owned the lock has ended, so a future owner gets a
-    // fresh feedback window even if it somehow reused the same id.
-    this.resetBusyFeedback();
+    // Deliberately does not touch the busy-feedback window: this also runs at
+    // the end of every read-only message, and a hover/copy while a mutation is
+    // still in flight must not re-arm notifications for the same owner.
     if (!this.refreshQueued) return;
     void this.refresh();
   }
@@ -751,6 +754,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       // while the settled owner still looked busy; dropping it lost that
       // refresh until the next 1.5 s poll. The read path below flushes it, and
       // a mutation flushes it in its own finally.
+      // Reaping is a real operation end, so the feedback window restarts.
+      this.resetBusyFeedback();
     }
     const intent = webviewMessageIntent(m.type);
     const gate = mutationGateDecision(m.type, { busy: this.mutations.isBusy(), pausedRebase: false });
@@ -781,6 +786,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         // that call only queues, so the read-heavy refresh never extends the
         // window in which the user's next click is rejected as busy.
         this.mutations.release(acquired.owner);
+        // A released lock is a finished operation: the next owner starts a
+        // fresh feedback window even if it reused an id.
+        this.resetBusyFeedback();
         this.disarmWatchdog(acquired.owner);
         this.flushDeferredRefresh();
       }
@@ -1728,6 +1736,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     } finally {
       this.mutations.markSettled(acquired.owner);
       this.mutations.release(acquired.owner);
+      this.resetBusyFeedback();
       this.disarmWatchdog(acquired.owner);
       // A poll that landed while recovery owned the lock was deferred; start it
       // now instead of waiting for the next 1.5 s tick.
@@ -3245,6 +3254,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       this.mutations.markSettled(acquired.owner);
       // Release before the post-push refresh, exactly like onMessage.
       this.mutations.release(acquired.owner);
+      this.resetBusyFeedback();
       this.disarmWatchdog(acquired.owner);
       this.flushDeferredRefresh();
     }
