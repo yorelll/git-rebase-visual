@@ -314,6 +314,21 @@ test("the clear control is a compact icon and the state lane uses the UI font", 
   assert.equal(declaration(".change-file .file-state", "opacity"), undefined, "the badge is not dimmed");
 });
 
+// --------------------------------------------------------- batch E4: in-field
+test("the clear icon is positioned inside the search field", () => {
+  // The wrapper takes over the input's flex slot, so the controls row keeps its
+  // two-column layout; the icon is absolute and never a second column.
+  assert.equal(declaration(".search-field.has-clear", "position"), "relative", "the filtered wrapper anchors the icon");
+  assert.equal(declaration(".search-field", "flex"), "1 1 150px", "the wrapper keeps the input's old flex basis");
+  assert.equal(declaration(".search-field", "min-width"), "0", "a narrow sidebar can still shrink the field");
+  assert.equal(declaration(".commit-search", "width"), "100%", "the input fills the wrapper");
+  assert.equal(declaration(".commit-search", "padding"), "4px 24px 4px 6px", "the right padding reserves the icon's corner");
+  assert.equal(declaration(".btn.clear-filter", "position"), "absolute", "the icon is inside the field, not a flex sibling");
+  assert.equal(declaration(".btn.clear-filter", "right"), "3px", "the icon hugs the input's right edge");
+  assert.equal(declaration(".btn.clear-filter", "top"), "50%", "the icon is vertically centred");
+  assert.equal(declaration(".btn.clear-filter", "transform"), "translateY(-50%)", "the centring transform carries the icon's own height");
+});
+
 // ---------------------------------------------------------------- N7: error
 test("compose error copy meets AA while red stays on the border", () => {
   const document = new JSDOM(composeDocument(), { runScripts: "outside-only", url: "https://compose.test/" });

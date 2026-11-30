@@ -640,11 +640,11 @@ const scenarios = {
     await page.render(baseState);
     await page.typeSearch("cif");
     await page.wait(150);
-    // The page renders its own 清除 button after the input. A real Tab from the
-    // focused search box proves it is still in the tab order now that the
-    // native `::-webkit-search-cancel-button` is hidden. Shift+Tab returns to
-    // the input so the screenshot still shows the typing state; the probe reads
-    // the recorded result.
+    // The page renders its own × inside the field, after the input. A real Tab
+    // from the focused search box proves it is still in the tab order now that
+    // the native `::-webkit-search-cancel-button` is hidden. Shift+Tab returns
+    // to the input so the screenshot still shows the typing state; the probe
+    // reads the recorded result.
     await page.tabTo(".list-controls .btn");
     await page.evaluate(`document.body.dataset.harnessClearTabbable = "true"`);
     await page.tabTo(".commit-search", { after: "[...document.querySelectorAll('.list-controls .btn')][0]", shift: true });

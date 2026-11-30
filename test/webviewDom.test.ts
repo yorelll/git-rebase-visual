@@ -250,6 +250,37 @@ test("the direction row states why reordering is unavailable instead of promisin
   }
 });
 
+// ---------------------------------------------------- E4: in-field clear
+test("the clear control is nested inside the search field and still restores focus", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(state([a, b, c], 4));
+    const search = doc.querySelector(".commit-search") as HTMLInputElement;
+    search.value = "commit-1";
+    search.dispatchEvent(new view.dom.window.Event("input", { bubbles: true }));
+
+    const field = doc.querySelector(".search-field") as HTMLElement;
+    assert.ok(field, "the input and the clear icon share one positioned wrapper");
+    assert.ok(field.classList.contains("has-clear"), "only the filtered field establishes the icon's containing block");
+    assert.equal(field.children[0], field.querySelector(".commit-search"), "the input is first in DOM order, so Tab reaches it first");
+    const clear = field.querySelector<HTMLButtonElement>('button[data-action="clear-filter"]');
+    assert.ok(clear, "the clear icon lives in the same wrapper, not beside it");
+    assert.equal(field.children[1], clear, "the icon follows the input inside the wrapper");
+    assert.equal(doc.querySelector(".list-controls")!.children[0], field, "the wrapper occupies the input's old flex slot");
+    assert.equal(clear!.getAttribute("aria-label"), "清除搜索", "the icon keeps its spoken name");
+
+    clear!.click();
+    const rebuilt = doc.querySelector(".commit-search") as HTMLInputElement;
+    assert.equal(rebuilt.value, "", "clearing empties the query");
+    assert.equal(doc.querySelector('.search-field button[data-action="clear-filter"]'), null, "the icon disappears");
+    assert.equal(doc.querySelector(".selection-count")?.textContent, "3 / 3", "the count returns to all commits");
+    assert.equal(doc.activeElement, rebuilt, "focus returns to the rebuilt input");
+  } finally {
+    view.close();
+  }
+});
+
 test("an empty timeline never points at the filter controls it does not render", () => {
   const view = createHarness();
   try {

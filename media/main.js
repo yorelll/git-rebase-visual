@@ -710,11 +710,23 @@
       if (compositionFinalValue === search.value) { compositionFinalValue = null; return; }
       compositionFinalValue = null; applySearch();
     });
-    controls.appendChild(search);
+    // The input and its clear icon share one positioned wrapper: the icon is
+    // absolutely placed inside the field's right edge (VS Code's own search box
+    // does the same) instead of being a sibling flex item, so it travels with
+    // the input at every sidebar width. The DOM order stays input → clear, so
+    // the keyboard walk is unchanged.
+    // `has-clear` establishes the containing block only while the absolute icon
+    // exists: a permanently positioned wrapper changes Chromium's text
+    // rasterisation for the rest of the list (measured as a subpixel-AA diff in
+    // unrelated scenarios), so the unfiltered field stays static.
+    const field = document.createElement("span"); field.className = "search-field" + (filterText ? " has-clear" : "");
+    field.appendChild(search);
+    controls.appendChild(field);
     const count = document.createElement("span"); count.className = "selection-count"; count.textContent = `${visible.length} / ${state.commits.length}`; controls.appendChild(count);
     // An icon-only button keeps its spoken name in `ariaLabel`/`title`; `×`
-    // alone would be read as the literal character by a screen reader.
-    if (filterText) controls.appendChild(button("×", () => { filterText = ""; persistUi(); renderList(); listEl.querySelector(".commit-search")?.focus(); }, { action: "clear-filter", className: "clear-filter", title: "清除搜索", ariaLabel: "清除搜索" }));
+    // alone would be read as the literal character by a screen reader. It is
+    // appended after the input so Tab reaches it next.
+    if (filterText) field.appendChild(button("×", () => { filterText = ""; persistUi(); renderList(); listEl.querySelector(".commit-search")?.focus(); }, { action: "clear-filter", className: "clear-filter", title: "清除搜索", ariaLabel: "清除搜索" }));
     listEl.appendChild(controls);
     const top = document.createElement("div"); top.className = "timeline-end"; top.textContent = "↑ Base / 较早"; listEl.appendChild(top);
     // Options (and collapsed locked-run groups) live in their own listbox.
