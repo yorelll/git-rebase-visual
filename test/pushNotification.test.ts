@@ -113,7 +113,18 @@ function createHarness(t: { after: (fn: () => void) => void }): Harness {
   t.after(async () => {
     (vscodeStub.window as any).withProgress = originalProgress;
     await (provider as any).recoveryPass?.catch?.(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // A push releases the lock and immediately asks for a refresh, which runs
+    // `git` inside `cwd`. If the temp repo is removed while that refresh is
+    // still walking, the spawn fails with ENOENT *after* the test has ended and
+    // the runner reports the test as failed (seen on CI, not locally). Wait for
+    // the refresh queue to go quiet — two consecutive idle checks, because a
+    // queued follow-up sets `refreshInFlight` synchronously from the release.
+    let quiet = 0;
+    const deadline = Date.now() + 5000;
+    while (quiet < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      quiet = (provider as any).refreshInFlight ? 0 : quiet + 1;
+    }
     try {
       removeRepo(cwd);
     } catch {
