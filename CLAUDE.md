@@ -65,7 +65,7 @@ The project keeps external versioned code-review reports and project responses s
 - 前景与背景同色时（如 primary 焦点环）必须换 token 或改画到内侧，不能以"能看见"收尾。
 - 门槛：正文 4.5:1；焦点指示器与图标 3:1。祖先 `opacity` 必须乘进有效对比度再判定。
 - **`opacity` 不能表达容器级禁用/待定**：`.item.disabled{opacity:.5}` 会把聚焦时的蓝色底一起洗淡（禁用项聚焦后文字仅 1.56:1）。只淡化文字与图标，保留不透明的选中底。
-- **High Contrast 不能靠"填色"表示 hover/选中**：hcDark 下 `list.hoverBackground` 默认就是 `#FFFFFF`，配白色前景 = **1:1，整行文字消失**。HC 用 outline/`contrastBorder` 表示状态，或为行显式配对可读前景。
+- **High Contrast 的列表填充是 10% 叠加，不是不透明白色**：`list.hoverBackground` 在 hcDark 是 `white.transparent(.1)`，`list.inactiveSelectionBackground` 在 hcDark **没有定义**、回落到 hover。**用夹具把不透明色钉进 HC 再据此判对比度，会造出根本不存在的 1:1 缺陷**——0.9.x 的"HC 白底白字 P1"就是这么来的，代价是一次返工。
 - **`errorForeground` 不是通用错误文字色**：light_modern 里它是 `#F85149`（为深色编辑器背景挑的亮红），画在 `#E5E5E5` 次按钮上只有 2.66:1。破坏性文案用 `list-errorForeground`（浅色 `#B01011`）或红底 + `button-foreground`。
 - **`*IconForeground` 只用于图标**：inline toast 曾直接拿 `notificationsInfoIcon-foreground` 当正文色（深 3.96 / 浅 2.93）。正文用 `foreground`。
 
@@ -87,6 +87,8 @@ The project keeps external versioned code-review reports and project responses s
 **验证方式**
 - 视觉结论要有真实渲染 + 计算样式 + 像素 diff；新增测试必须能在修复前的提交上失败。
 - 先排除工具伪影再下产品结论（例如未求值的模板字面量会让 `\\n` 变成字面量、`getComputedStyle` 对 `::-webkit-search-cancel-button` 恒返回 UA 值；`-webkit-line-clamp` 会漏出被裁的原文，别当成真实裁切）。
+- **夹具里的 token 只能来自主题文件或 registry 原值**。为了"贴近旧版本"手工钉一个颜色、或把解析不出的表达式置空，都会把工具的假设写成产品的缺陷；解析不了的 token 要显式报告，不能用近似值冒充。
+- 转述别人的测量前先核对该测量成立的前提。二手数据一旦被当成既定事实派给实现方，返工成本是核实成本的十倍。
 - HC 的 token 大多不在主题 JSON 里，来自 workbench registry 默认值；查 HC 对比度必须取 registry，不能只读主题文件。
 - 反应式测试不要固定 sleep 等后台任务：push 结束后"先放锁再刷新"仍在跑，`t.after` 删掉临时仓库会让 git spawn ENOENT，runner 记为失败。等队列真正 idle 再清理。
 
