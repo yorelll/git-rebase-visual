@@ -21,6 +21,7 @@ import {
   isDirty,
   conflictedFiles,
   isAncestor,
+  isRootCommit,
   checkGitFeature,
   knownGitVersion,
 } from "../git/commitLog";
@@ -133,6 +134,24 @@ const PENDING_APPEND_KEY = "gitRebaseVisual.pendingAppend";
 let inlineToastSink: ((message: string, duration?: number) => void) | undefined;
 /** One busy-feedback pair per owner per window, so repeated clicks stay quiet. */
 const BUSY_FEEDBACK_WINDOW_MS = 2000;
+/**
+ * Hard cap for each side of the post-rewrite lock audit, exact base or not.
+ *
+ * An "exact" base is not a size bound: when upstream is the root commit,
+ * `resolveBase` returns the root as a normal base, so the rewritten segment is
+ * the whole branch. The cap makes the audit's worst case independent of
+ * repository size.
+ *
+ * Patch-ids for a side are computed in one batched pass (`git log --stdin` piped
+ * to one `git patch-id`), not two processes per commit. Without batching, a
+ * 512-commit side would spawn about 1,024 Git processes; with it, two processes
+ * cover the side, so the cap can support realistic multi-hundred-commit rebases
+ * without approaching the 90-second mutation watchdog. Truncation beyond the cap
+ * is reported as indeterminate, never as success.
+ *
+ * The original defect audited 3,664 commits in 531 s for a one-commit drop.
+ */
+export const LOCK_AUDIT_SCAN_LIMIT = 512;
 
 type PendingAppend = PendingAppendRecord;
 
@@ -177,6 +196,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * one.
    */
   private refreshQueued = false;
+  /** A full refresh (writes allowed) is pending; read-only requests do not set it. */
+  private refreshQueuedFull = false;
   private refreshInFlight?: Promise<void>;
   private refreshGeneration = 0;
   /**
@@ -203,6 +224,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     operation: string;
     oldTip: string | undefined;
     affectedCount: number;
+    /** Base of the rebase that produced this pause, for the bounded lock audit. */
+    base?: RebaseBase;
     undoRecord?: UndoRecord;
   };
   private readonly output: vscode.OutputChannel;
@@ -329,11 +352,15 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         // busy-feedback window.
         this.resetBusyFeedback();
       }
-      // `refresh()` defers itself while a write owns the lock, so the poll no
-      // longer has to duplicate the busy decision (and can no longer lose a
-      // queued request by clearing it here).
+      // A write owns the lock: publish the read-only half of the state so a
+      // multi-minute rebase/audit cannot freeze the panel. The write-capable
+      // half (stash recovery) must wait; `refresh()` still defers while busy.
       if (this.view) {
-        void this.refresh();
+        if (this.mutations.isBusy()) {
+          void this.tryRefreshReadOnly("poll");
+        } else {
+          void this.refresh();
+        }
       }
     }, 400);
   }
@@ -378,31 +405,79 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * that write.
    */
   public refresh(): Promise<void> {
+    // A full refresh (recovery included) is write-capable; while the mutation
+    // lock is held it must wait, exactly like before.
+    this.refreshQueuedFull = true;
     if (this.mutations.isBusy()) {
-      this.refreshQueued = true;
       return Promise.resolve();
     }
     return this.pumpRefreshes();
   }
 
+  /**
+   * Publishes Git's read-only state while a mutation is in flight.
+   *
+   * Status, commits, presentation and `rebaseInProgress` are reads; none of them
+   * can race a write in a way the write lock exists to prevent. Recovery is
+   * deliberately excluded (see `refreshOnce`) because it applies stashes.
+   * This is what keeps the 1.5 s poll useful during a long rebase or the
+   * post-continue audit instead of leaving the panel on a stale frame.
+   */
+  private refreshReadOnly(): Promise<void> {
+    this.refreshQueued = true;
+    return this.pumpRefreshes();
+  }
+
+  /**
+   * `refreshReadOnly` that cannot throw into a caller which has real work left.
+   *
+   * Continue/abort publish the read-only state first and then recover the stash
+   * and audit the rewrite. Those two are the operations the user is waiting for;
+   * a failed status read (a transient Git error, a closed view) must be logged
+   * and skipped, not abort the recovery and leave the panel on "paused".
+   */
+  private async tryRefreshReadOnly(source: string): Promise<void> {
+    try {
+      await this.refreshReadOnly();
+    } catch (error) {
+      this.log("refresh", `只读刷新失败（${source}）：${String((error as any)?.message ?? error)}`);
+    }
+  }
+
   /** Runs queued refreshes one at a time, newest request wins. */
   private pumpRefreshes(): Promise<void> {
     if (this.refreshInFlight) {
-      this.refreshQueued = true;
       return this.refreshInFlight;
     }
     const loop = (async () => {
       try {
-        do {
-          this.refreshQueued = false;
-          await this.refreshOnce();
-        } while (this.refreshQueued && !this.mutations.isBusy());
+        for (;;) {
+          const busy = this.mutations.isBusy();
+          if (this.refreshQueuedFull && !busy) {
+            // A full run also renders the read-only state, so it satisfies any
+            // read-only request that arrived alongside it.
+            this.refreshQueuedFull = false;
+            this.refreshQueued = false;
+            await this.refreshOnce(true);
+            continue;
+          }
+          if (this.refreshQueued) {
+            // Read-only requests are allowed while busy; this is the case the
+            // poll relies on. Full requests stay queued for the release path.
+            this.refreshQueued = false;
+            await this.refreshOnce(false);
+            continue;
+          }
+          break;
+        }
       } finally {
         this.refreshInFlight = undefined;
       }
-      // A request that arrived as the loop exited, or while a write held the
-      // lock, is started now that the loop slot is free.
-      if (this.refreshQueued && !this.mutations.isBusy()) {
+      // A request that arrived as the loop exited, or a full request that was
+      // queued while a write held the lock, is started now that the slot is
+      // free (and, for a full request, the write has released). A read-only
+      // request may always run, including while busy.
+      if (this.refreshQueued || (this.refreshQueuedFull && !this.mutations.isBusy())) {
         await this.pumpRefreshes();
       }
     })();
@@ -418,7 +493,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     // Deliberately does not touch the busy-feedback window: this also runs at
     // the end of every read-only message, and a hover/copy while a mutation is
     // still in flight must not re-arm notifications for the same owner.
-    if (!this.refreshQueued) return;
+    if (!this.refreshQueued && !this.refreshQueuedFull) return;
     void this.refresh();
   }
 
@@ -428,7 +503,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     this.busyFeedbackAt = 0;
   }
 
-  private async refreshOnce(): Promise<void> {
+  /**
+   * Renders state. `recover: false` skips the one write-capable step (stash /
+   * append reconciliation) and is safe to run while a mutation owns the lock.
+   */
+  private async refreshOnce(recover = true): Promise<void> {
     const generation = ++this.refreshGeneration;
     const isCurrent = () => generation === this.refreshGeneration;
     const postCurrent = (msg: any) => {
@@ -485,7 +564,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     // Recovery performs Git writes; it must not sit in front of the commit list
     // (six to fourteen sequential Git calls, every 1.5 s, while a record stays
     // pending). The list renders first and the pass runs afterwards.
-    if (!rebaseInProgress) {
+    if (recover && !rebaseInProgress) {
       void this.scheduleRecovery(root);
     }
 
@@ -613,8 +692,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     if (!isCurrent()) {
       return;
     }
-    this.commits = commits;
-    this.lockedHashes = new Set(
+    const lockedSet = new Set(
       commits.filter((commit) => lockedFlags.get(commit.hash)).map((commit) => commit.hash)
     );
     // A status poll runs every 1.5s. It must not invalidate a normal drag merely
@@ -628,11 +706,23 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         range: rangeArgvKey(range.revRange),
         rebaseInProgress,
         hashesNewestFirst: commits.map((commit) => commit.hash),
-        lockedHashes: this.lockedHashes,
+        lockedHashes: lockedSet,
       }
     );
-    this.canonicalSnapshotKey = snapshot.key;
-    this.canonicalRevision = snapshot.revision;
+    if (recover) {
+      // Only a write-capable refresh may replace the snapshot that actions read
+      // (`this.commits`, `this.lockedHashes`, `canonicalRevision`). A read-only
+      // refresh runs while a mutation is parked on a modal; assigning here would
+      // let the post-modal action build its plan from a newer list than the one
+      // it validated, and let `runRebase` compute `onto` from a different
+      // snapshot. The webview still receives the fresh frame from the locals
+      // above; the action-visible state is updated by the full refresh that runs
+      // as soon as the lock is released.
+      this.commits = commits;
+      this.lockedHashes = lockedSet;
+      this.canonicalSnapshotKey = snapshot.key;
+      this.canonicalRevision = snapshot.revision;
+    }
 
     // Send oldest-first (root at top, newest at bottom) for a natural timeline.
     const ordered = [...commits].reverse();
@@ -661,7 +751,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         worktreeKind: change.worktreeKind,
         conflicted: change.conflicted,
       })),
-      canonicalRevision: this.canonicalRevision,
+      // The frame is self-consistent: this revision belongs to the hashes being
+      // posted. It is deliberately not written back for a read-only run (above),
+      // so a mutation that is parked on a modal keeps acting on its snapshot.
+      canonicalRevision: snapshot.revision,
       canonicalOrder: ordered.map((commit) => commit.hash),
       recoveryNotice: this.recoveryNotice,
       commits: ordered.map((c) => ({
@@ -1126,13 +1219,26 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case "rebaseTo": {
-          const commit = this.commits.find((c) => c.hash === m.hash)!;
+          // The modal can stay open while the 1.5 s poll publishes a newer
+          // frame. Pin the actionable snapshot and refuse after the modal if
+          // the history it described is gone; otherwise the plan would be
+          // built from a list this prompt never showed.
+          const snapshotRevision = this.canonicalRevision;
+          const commit = this.commits.find((c) => c.hash === m.hash);
+          if (!commit) {
+            toast("warn", "commit 列表已变化；未执行变基。 ");
+            return;
+          }
           const confirm = await vscode.window.showWarningMessage(
             `将在 ${commit.shortHash} “${commit.subject}” 停靠 (edit)。这会开始变基并改写后续提交。`,
             { modal: true },
             "开始变基"
           );
           if (confirm !== "开始变基") {
+            return;
+          }
+          if (this.canonicalRevision !== snapshotRevision || !this.isCurrentCommitHash(m.hash)) {
+            toast("warn", "commit 列表已变化；未执行变基，请确认后重试。 ");
             return;
           }
           await this.runRebase(cwd!, {
@@ -1256,6 +1362,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           }
           // Restore the auto-stash once the rebase is fully done.
           if (!(await isRebaseInProgress(cwd!))) {
+            // Git has already ended the rebase; publish that fact before the
+            // stash recovery and the lock audit. Those are what used to keep
+            // the panel showing "paused" for minutes after Continue succeeded.
+            await this.tryRefreshReadOnly("continue");
             await this.recoverPendingStash(cwd!, this.root!);
             const appendRestored = await this.restorePendingAppend(cwd!, this.root!);
             if (!appendRestored) {
@@ -1272,7 +1382,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
                   pending.operation,
                   pending.oldTip,
                   pending.affectedCount,
-                  pending.undoRecord
+                  pending.undoRecord,
+                  pending.base
                 );
               } else {
                 if (pending.undoRecord) await this.undo.mark(pending.undoRecord, "aborted");
@@ -1295,6 +1406,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           await abortRebase(cwd!);
           if (this.pendingRewrite?.undoRecord) await this.undo.mark(this.pendingRewrite.undoRecord, "aborted");
           this.pendingRewrite = undefined;
+          // Abort has ended the rebase; publish before recovery runs, for the
+          // same reason as Continue above.
+          await this.tryRefreshReadOnly("abort");
           await this.recoverPendingStash(cwd!, this.root!);
           await this.restorePendingAppend(cwd!, this.root!, true);
           toast("info", "已 Abort 变基并请求恢复变基前历史。", 5000);
@@ -1373,6 +1487,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async combineWithPrevious(cwd: string, hash: string, action: "squash" | "fixup"): Promise<void> {
+    // Pin the snapshot the prompt describes. The lock validation and the modal
+    // are both async; if a refresh replaces the history in between, the
+    // predecessor that was validated is no longer necessarily the predecessor
+    // the rebase would combine into.
+    const snapshotRevision = this.canonicalRevision;
     const ordered = [...this.commits].reverse();
     const index = ordered.findIndex((commit) => commit.hash === hash);
     if (index <= 0) {
@@ -1395,10 +1514,20 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       action === "squash" ? "Squash" : "Fixup"
     );
     if (confirmed !== (action === "squash" ? "Squash" : "Fixup")) return;
+    const current = [...this.commits].reverse();
+    const currentIndex = current.findIndex((commit) => commit.hash === hash);
+    if (
+      this.canonicalRevision !== snapshotRevision
+      || currentIndex <= 0
+      || current[currentIndex - 1].hash !== predecessor.hash
+    ) {
+      toast("warn", "commit 列表已变化；未执行 squash/fixup，请确认后重试。 ");
+      return;
+    }
     await this.runRebase(cwd, {
       items: this.itemsWith((itemHash) => itemHash === hash ? action : undefined),
       operation: label,
-      affectedCount: ordered.length - index + 1,
+      affectedCount: current.length - currentIndex + 1,
     });
   }
 
@@ -2144,91 +2273,244 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     operation: string,
     root: string,
     beforeTip: string | undefined,
-    undoRecord?: UndoRecord
+    undoRecord?: UndoRecord,
+    base?: RebaseBase
   ): Promise<boolean> {
     const lockedPatchIds = this.locks.lockedPatchIds(root);
-    if (lockedPatchIds.size === 0 || !beforeTip) {
+    const lockedHashes = this.locks.lockedHashes(root);
+    if ((lockedPatchIds.size === 0 && lockedHashes.size === 0) || !beforeTip) {
       return false;
     }
-    // Only locks reachable from the pre-rewrite tip are expected. The post
-    // side must include all of HEAD, not just the divergent commits: Git can
-    // skip an already-applied patch during rebase, leaving its equivalent patch
-    // in the shared ancestry where it still correctly remains locked.
-    // `beforeTip` is the full 40-hex value `headTip` read before the rewrite;
-    // `HEAD` is fixed. Both are revisions, never options.
-    const [before, after] = await Promise.all([
-      runGit(["rev-list", beforeTip], { cwd }),
-      runGit(["rev-list", "HEAD"], { cwd }),
-    ]);
-    if (before.code !== 0 || after.code !== 0) {
-      this.log("lock", `改写后无法枚举 commit，跳过锁定 patch 连续性检查：${before.stderr || before.stdout || after.stderr || after.stdout}`);
-      return false;
+
+    // A known base is the exact rewrite boundary. Commits below it were not
+    // replayed and keep their hashes, so only the two segments between the base
+    // and the tips can contain a lost locked patch:
+    //   before: base..oldTip  (what the rewrite consumed)
+    //   after:  base..HEAD    (what it produced)
+    //
+    // "Exact" is not a size bound. When upstream is the root commit,
+    // `resolveBase` returns `{root:false, base:<root>}` because the root is not
+    // in the rendered range; the segment is then the whole branch. The root flag
+    // alone is therefore not enough, so check the base structurally and treat
+    // that shape as the fallback. Both shapes are capped: a rebase of any size
+    // must not hold the mutation lock for minutes.
+    const baseIsRoot = base && !base.root ? await isRootCommit(cwd, base.base) : false;
+    const exactBase = base && !base.root && !baseIsRoot ? base.base : undefined;
+    const scanLimit = LOCK_AUDIT_SCAN_LIMIT;
+    const beforeRevision = exactBase ? `${exactBase}..${beforeTip}` : beforeTip;
+    const afterRevision = exactBase ? `${exactBase}..HEAD` : "HEAD";
+    const readRange = async (
+      revision: string
+    ): Promise<{ hashes: string[]; truncated: boolean } | undefined> => {
+      // Always cap, exact range or not. Ask for one extra row so "exactly at the
+      // limit" is distinguishable from "there is more", without a second count.
+      const args = ["rev-list", `--max-count=${scanLimit + 1}`, revision];
+      const res = await runGit(args, { cwd });
+      if (res.code !== 0) {
+        return undefined;
+      }
+      let hashes = res.stdout.split(/\r?\n/).map((hash) => hash.trim()).filter(Boolean);
+      let truncated = false;
+      if (hashes.length > scanLimit) {
+        hashes = hashes.slice(0, scanLimit);
+        truncated = true;
+      }
+      return { hashes, truncated };
+    };
+
+    // A warning raised here always suppresses the caller's "已完成" message:
+    // a complete scan with no missing lock is the only success evidence.
+    const raiseWarning = (message: string): true => {
+      // INVARIANT: a non-modal notification's promise settles only when the user
+      // dismisses it, so it must never be awaited while the mutation lock is
+      // held. The Undo action therefore runs from the notification's own
+      // callback, under a fresh lock; this method only reports the warning.
+      let undoing = false;
+      if (undoRecord) {
+        void vscode.window.showWarningMessage(message, "Undo").then((choice) => {
+          if (choice !== "Undo") return;
+          void this.withMutationLock("undo", "撤销改写", "notify", async () => {
+            undoing = true;
+            await this.undoLatest(cwd, undoRecord.id);
+          }).then(
+            () => {
+              // `withMutationLock` returns undefined when the lock is busy, in
+              // which case `work` never ran. Record it instead of silently
+              // dropping the user's Undo.
+              if (!undoing) {
+                this.log("mutation", "Undo 未执行：操作锁仍被占用（撤销改写）。");
+                // The notification is already dismissed by the click, so the log
+                // line alone would leave the user believing history was rolled
+                // back. `toast` is fire-and-forget and never blocks the lock.
+                toast("warn", "撤销未执行：另一个操作正在进行。请稍后从视图标题 Undo 或运行 gitRebaseVisual.undo 重试。");
+              }
+            },
+            (error) => {
+              // Never let a failed undo become an unhandled rejection.
+              this.log("mutation", `Undo 失败：${String((error as any)?.message ?? error)}`);
+            }
+          );
+        });
+      } else {
+        void vscode.window.showWarningMessage(message);
+      }
+      return true;
+    };
+
+    const [before, after] = await Promise.all([readRange(beforeRevision), readRange(afterRevision)]);
+    if (!before || !after) {
+      const rangeLabel = exactBase ? `${beforeRevision} / ${afterRevision}` : beforeRevision;
+      this.log("lock", `改写后无法枚举 commit，锁定 patch 审计未完成：${rangeLabel}`);
+      return raiseWarning(
+        `${operation}：改写已完成，但锁定 patch 审计未完成（无法枚举 commit）。`
+          + `无法确认是否丢失锁定 patch；${undoRecord ? "请确认结果，或使用 Undo 恢复改写前历史" : "此操作没有自动 Undo 检查点，请确认结果"}。`
+      );
     }
-    const beforeHashes = before.stdout.split(/\r?\n/).map((hash) => hash.trim()).filter(Boolean);
+
+    const incompleteReasons: string[] = [];
+    if (before.truncated || after.truncated) {
+      let boundary: string;
+      if (baseIsRoot) {
+        boundary = "rebase 起点是仓库根 commit";
+      } else if (base?.root) {
+        boundary = "rebase 起点为 --root";
+      } else if (base) {
+        boundary = `改写段超过每侧扫描上限 ${scanLimit} 个 commit`;
+      } else {
+        boundary = "rebase 起点未知";
+      }
+      incompleteReasons.push(boundary);
+      this.log(
+        "lock",
+        `锁定 patch 审计被截断：${boundary}（每侧扫描上限 ${scanLimit}；`
+          + `before=${before.hashes.length}${before.truncated ? "+" : ""}，`
+          + `after=${after.hashes.length}${after.truncated ? "+" : ""}）。`
+          + "未扫描的历史不能作为“没有丢失锁定 patch”的依据。"
+      );
+    }
+
+    // Compute patch-ids for a whole side in one Git pass. At the scan cap this
+    // replaces hundreds of per-commit `diff-tree` + `patch-id` process pairs
+    // with two processes, which is what makes a cap this size safe under the
+    // mutation watchdog. A Git failure is indeterminate, never "nothing lost".
+    let patchLookupFailed = false;
+    const lookupPatchIds = async (hashes: string[]): Promise<Map<string, string | undefined> | undefined> => {
+      if (hashes.length === 0) {
+        return new Map();
+      }
+      try {
+        return await this.locks.computePatchIds(cwd, hashes);
+      } catch (error) {
+        patchLookupFailed = true;
+        const detail = String((error as any)?.message ?? error);
+        incompleteReasons.push("无法计算 patch-id");
+        this.log("lock", `锁定 patch 审计未完成：无法计算 patch-id（${detail}）。`);
+        return undefined;
+      }
+    };
+
     const expectedPatchIds = new Set<string>();
-    for (const hash of beforeHashes) {
-      const patchId = await this.locks.computePatchId(cwd, hash);
-      if (patchId && lockedPatchIds.has(patchId)) {
-        expectedPatchIds.add(patchId);
+    if (lockedPatchIds.size > 0) {
+      const beforePatchIds = await lookupPatchIds(before.hashes);
+      if (beforePatchIds) {
+        for (const hash of before.hashes) {
+          const patchId = beforePatchIds.get(hash);
+          if (patchId && lockedPatchIds.has(patchId)) {
+            expectedPatchIds.add(patchId);
+          }
+        }
       }
     }
-    if (expectedPatchIds.size === 0) {
-      return false;
-    }
-    const hashes = after.stdout.split(/\r?\n/).map((hash) => hash.trim()).filter(Boolean);
     const presentPatchIds = new Set<string>();
-    for (const hash of hashes) {
-      const patchId = await this.locks.computePatchId(cwd, hash);
-      if (patchId && expectedPatchIds.has(patchId)) {
-        presentPatchIds.add(patchId);
+    // Nothing to look for when no lock in the rewritten segment had a patch-id
+    // (for example only out-of-range hash locks). Skipping this pass also keeps
+    // the audit from computing patch-ids for a segment it cannot warn about.
+    if (expectedPatchIds.size > 0 && !patchLookupFailed) {
+      const afterPatchIds = await lookupPatchIds(after.hashes);
+      if (afterPatchIds) {
+        for (const hash of after.hashes) {
+          const patchId = afterPatchIds.get(hash);
+          if (patchId && expectedPatchIds.has(patchId)) {
+            presentPatchIds.add(patchId);
+          }
+        }
       }
     }
-    const missing = this.locks.missingPatchIds(root, presentPatchIds, expectedPatchIds);
-    if (missing.length === 0) {
+    const missingPatchIds = expectedPatchIds.size > 0 && !patchLookupFailed
+      ? this.locks.missingPatchIds(root, presentPatchIds, expectedPatchIds)
+      : [];
+
+    // Locks outside the rewritten segment keep their original hash: the rebase
+    // never replayed them. When the scanned range is complete, "outside the
+    // segment" is exhaustive, so object existence is enough to prove this
+    // rewrite did not drop them. One batched `cat-file --batch-check` covers any
+    // number of locks; per-hash ancestry probes cost up to two Git processes
+    // each and approached the 90-second mutation watchdog around 100 locks.
+    // A missing object is inconclusive (it may have been pruned independently),
+    // so it yields an incomplete audit, never a confirmed loss and never success.
+    if (incompleteReasons.length === 0) {
+      const inRange = new Set(before.hashes);
+      const outOfRange = [...lockedHashes].filter((hash) => !inRange.has(hash));
+      if (outOfRange.length > 0) {
+        try {
+          const presence = await this.locks.checkCommitObjects(cwd, outOfRange);
+          const unreadable = outOfRange.filter((hash) => presence.get(hash) !== "commit");
+          if (unreadable.length > 0) {
+            const reason = `${unreadable.length} 个范围外锁定 commit 无法读取`;
+            incompleteReasons.push(reason);
+            this.log(
+              "lock",
+              `锁定 patch 审计未完成：${reason}（${unreadable
+                .slice(0, 5)
+                .map((hash) => hash.slice(0, 10))
+                .join("、")}${unreadable.length > 5 ? "…" : ""}）。`
+            );
+          }
+        } catch (error) {
+          incompleteReasons.push("无法检查范围外锁定 commit");
+          this.log(
+            "lock",
+            `锁定 patch 审计未完成：无法检查范围外锁定 commit（${String(
+              (error as any)?.message ?? error
+            )}）。`
+          );
+        }
+      }
+    }
+
+    if (missingPatchIds.length === 0) {
+      if (incompleteReasons.length > 0) {
+        // The scans completed without finding a loss, but they did not cover
+        // all history. Only two complete scans may lead to "已完成".
+        return raiseWarning(
+          `${operation}：改写已完成，但锁定 patch 审计未完成（${incompleteReasons.join("；")}）。`
+            + `无法确认没有锁定 patch 丢失；${undoRecord ? "请确认结果，或使用 Undo 恢复改写前历史" : "此操作没有自动 Undo 检查点，请确认结果"}。`
+        );
+      }
       return false;
     }
-    const short = missing.map((patchId) => patchId.slice(0, 10)).join("、");
-    this.log("lock", `改写后未找到 ${missing.length} 个锁定 patch-id：${short}`);
+    const labels = missingPatchIds.map((patchId) => `patch ${patchId.slice(0, 10)}`);
+    const short = labels.join("、");
+    const count = labels.length;
+    const noun = "个锁定 patch";
+    this.log("lock", `改写后未找到 ${count} ${noun}：${short}`);
+    // A truncated scan cannot distinguish "the patch was lost" from "the patch
+    // is in the part we did not read". Even with hits in the scanned window the
+    // honest verdict is indeterminate, never a confirmed loss and never success.
+    if (incompleteReasons.length > 0) {
+      return raiseWarning(
+        `${operation}：改写已完成，但锁定 patch 审计未完成（${incompleteReasons.join("；")}）。`
+          + `已扫描部分未找到 ${count} ${noun}（${short}），但剩余历史未扫描，无法确认是否丢失。`
+          + `${undoRecord ? "请确认结果，或使用 Undo 恢复改写前历史" : "此操作没有自动 Undo 检查点，请确认结果"}。`
+      );
+    }
     // Name the operation in both shapes: the user must be able to tell whether
     // the rewrite that lost a locked patch was a drop, a reorder, an append or
     // an edit. The rest of each message is unchanged.
     const message = undoRecord
-      ? `${operation}：改写后未找到 ${missing.length} 个锁定 patch（${short}）。原锁定记录已保留，避免该改动被静默解锁。请确认结果，或使用 Undo 恢复改写前历史。`
-      : `${operation}：改写后未找到 ${missing.length} 个锁定 patch（${short}）。原锁定记录已保留，避免该改动被静默解锁；此操作没有自动 Undo 检查点，请确认结果。`;
-    // INVARIANT: a non-modal notification's promise settles only when the user
-    // dismisses it, so it must never be awaited while the mutation lock is held.
-    // The Undo action therefore runs from the notification's own callback, under
-    // a fresh lock; this method only reports that the warning was raised.
-    let undoing = false;
-    if (undoRecord) {
-      void vscode.window.showWarningMessage(message, "Undo").then((choice) => {
-        if (choice !== "Undo") return;
-        void this.withMutationLock("undo", "撤销改写", "notify", async () => {
-          undoing = true;
-          await this.undoLatest(cwd, undoRecord.id);
-        }).then(
-          () => {
-            // `withMutationLock` returns undefined when the lock is busy, in
-            // which case `work` never ran. Record it instead of silently
-            // dropping the user's Undo.
-            if (!undoing) {
-              this.log("mutation", "Undo 未执行：操作锁仍被占用（撤销改写）。");
-              // The notification is already dismissed by the click, so the log
-              // line alone would leave the user believing history was rolled
-              // back. `toast` is fire-and-forget and never blocks the lock.
-              toast("warn", "撤销未执行：另一个操作正在进行。请稍后从视图标题 Undo 或运行 gitRebaseVisual.undo 重试。");
-            }
-          },
-          (error) => {
-            // Never let a failed undo become an unhandled rejection.
-            this.log("mutation", `Undo 失败：${String((error as any)?.message ?? error)}`);
-          }
-        );
-      });
-    } else {
-      void vscode.window.showWarningMessage(message);
-    }
-    return true;
+      ? `${operation}：改写后未找到 ${count} ${noun}（${short}）。原锁定记录已保留，避免该改动被静默解锁。请确认结果，或使用 Undo 恢复改写前历史。`
+      : `${operation}：改写后未找到 ${count} ${noun}（${short}）。原锁定记录已保留，避免该改动被静默解锁；此操作没有自动 Undo 检查点，请确认结果。`;
+    return raiseWarning(message);
   }
 
   /**
@@ -2242,7 +2524,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     operation: string,
     oldTip: string | undefined,
     affectedCount: number,
-    undoRecord?: UndoRecord
+    undoRecord?: UndoRecord,
+    base?: RebaseBase
   ): Promise<boolean> {
     const newTip = await this.headTip(cwd);
     if (!newTip) {
@@ -2252,7 +2535,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     if (undoRecord) await this.undo.complete(undoRecord, newTip);
     const details = `${operation}; 范围 ${affectedCount} 个 commit; old tip ${oldTip ?? "unknown"}; new tip ${newTip}`;
     this.log("rebase", `完成 ${details}`);
-    const warned = await this.warnMissingLockedPatches(cwd, operation, this.root!, oldTip, undoRecord);
+    const warned = await this.warnMissingLockedPatches(cwd, operation, this.root!, oldTip, undoRecord, base);
     if (warned) {
       // The data-integrity warning already reports the outcome; a second
       // "已完成" notification for the same event would only be noise.
@@ -2373,6 +2656,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         operation: plan.operation ?? "变基",
         oldTip,
         affectedCount: plan.affectedCount ?? plan.items.length,
+        base: onto,
         undoRecord,
       };
       // Keep the pending stash; it is applied on Continue/Abort, never popped,
@@ -2407,7 +2691,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           plan.operation ?? "变基",
           oldTip,
           plan.affectedCount ?? plan.items.length,
-          undoRecord
+          undoRecord,
+          onto
         );
         // A rewrite changed history regardless of whether a warning replaced
         // the success notification, so always refresh. The old "user chose
@@ -2494,9 +2779,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         affectedHashes: this.itemsWith().map((item) => item.hash),
         affectedSteps: this.commits.length,
       });
+      const onto = await this.computeBase(cwd);
       const outcome = await executeRebase(cwd, {
         items: this.itemsWith((h) => (h === hash ? "edit" : undefined)),
-        onto: await this.computeBase(cwd),
+        onto,
       });
       if (!outcome.stopped) {
         throw new Error(outcome.message || "未能在目标 commit 停靠，已取消追加操作。");
@@ -2545,6 +2831,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         operation: "追加暂存区",
         oldTip,
         affectedCount: this.commits.length,
+        base: onto,
         undoRecord,
       };
 
@@ -2575,7 +2862,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           pending.operation,
           pending.oldTip,
           pending.affectedCount,
-          pending.undoRecord
+          pending.undoRecord,
+          pending.base
         );
         if (warned) {
           // The missing-lock warning already reports this rewrite.

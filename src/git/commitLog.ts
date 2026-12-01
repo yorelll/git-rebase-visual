@@ -399,10 +399,42 @@ export async function rebaseAtEditStop(cwd: string): Promise<boolean> {
   }
 }
 
+/**
+ * In-memory cache for `repoRoot`. Looking up a patch-id for N commits used to
+ * spawn an extra `rev-parse --show-toplevel` per commit (3 Git processes per
+ * commit instead of 2); the top-level directory of a workspace cannot change
+ * during an extension session, so the lookup is repeated work. `undefined`
+ * results are deliberately not cached: a folder can become a repository later
+ * (or be re-initialized after `git init`).
+ *
+ * There is intentionally no production invalidation path beyond
+ * `clearRepoRootCache`. The key is the extension's workspace folder, and an
+ * extension host session cannot change that folder's Git top-level: moving or
+ * re-initializing the repository means opening a different folder, which
+ * reloads the extension host (and therefore this module). Deleting `.git` under
+ * a live workspace is not a supported transition. Tests recreate repositories
+ * at reused temporary paths, so they clear this cache through
+ * `clearPatchIdCache`; the exported clearer also serves a manual recovery path.
+ */
+const repoRootCache = new Map<string, string>();
+
+/** Clears the in-memory repo-root cache (used between tests and on demand). */
+export function clearRepoRootCache(): void {
+  repoRootCache.clear();
+}
+
 /** Returns the repository top-level directory, or undefined when not a repo. */
 export async function repoRoot(cwd: string): Promise<string | undefined> {
+  const cached = repoRootCache.get(cwd);
+  if (cached !== undefined) {
+    return cached;
+  }
   const res = await runGit(["rev-parse", "--show-toplevel"], { cwd });
-  return res.code === 0 ? res.stdout.trim() : undefined;
+  const root = res.code === 0 ? res.stdout.trim() : undefined;
+  if (root) {
+    repoRootCache.set(cwd, root);
+  }
+  return root;
 }
 
 /**
@@ -438,6 +470,28 @@ export async function isAncestor(
     { cwd }
   );
   return res.code === 0;
+}
+
+/**
+ * True when `hash` has no parents, i.e. it is the root commit of its history.
+ *
+ * A rebase whose upstream is the root commit still produces
+ * `{root:false, base:<root>}` from `resolveBase`, because the root itself is not
+ * in the rendered range. Treating that base as an exact boundary would silently
+ * turn the lock audit into a whole-branch scan; callers use this structural
+ * check instead of trusting the `root` flag alone.
+ */
+export async function isRootCommit(cwd: string, hash: string): Promise<boolean> {
+  const res = await runGit(
+    withPositionals(["rev-list", "--parents", "-n", "1"], [hash]),
+    { cwd }
+  );
+  if (res.code !== 0) {
+    return false;
+  }
+  const fields = res.stdout.trim().split(/\s+/).filter(Boolean);
+  // `<commit> <parent>...`; a root commit has exactly the commit field.
+  return fields.length === 1;
 }
 
 export interface CommitDetail {
@@ -596,6 +650,10 @@ const patchIdCache = new Map<string, string | undefined>();
 /** Clears the in-memory patch-id cache (used between tests and on demand). */
 export function clearPatchIdCache(): void {
   patchIdCache.clear();
+  // Both caches derive from the same repository identity. Test repos are
+  // created and removed repeatedly, so a root cached for a reused temporary
+  // path must not outlive the repository it described.
+  clearRepoRootCache();
 }
 
 /**
@@ -637,4 +695,148 @@ export async function patchId(cwd: string, hash: string): Promise<string | undef
   const id = res.stdout.trim().split(/\s+/)[0] || undefined;
   patchIdCache.set(key, id);
   return id;
+}
+
+/**
+ * Upper bound for the diff stream produced while batch-computing patch-ids.
+ * At the audit cap (512 commits), 128 MiB is ~256 KiB of diff per commit; larger
+ * streams throw instead of letting Git fall back to hundreds of per-commit
+ * processes and risking the mutation watchdog.
+ */
+const PATCH_ID_BATCH_MAX_BUFFER = 128 * 1024 * 1024;
+
+/**
+ * Computes patch-ids for many commits in one pass.
+ *
+ * The per-commit path runs `diff-tree` and `patch-id` separately for every
+ * commit. A 512-commit audit would therefore spawn over a thousand Git
+ * processes, which is far too slow for the mutation watchdog. `git log
+ * --no-walk --stdin` reads the exact requested hashes (no traversal), emits
+ * their diffs in the same form as `diff-tree -p --root` (including root
+ * commits), and one `patch-id --stable` process maps each diff back to its
+ * commit id. Merge and empty commits simply produce no patch-id line, matching
+ * the per-commit path's `undefined`.
+ *
+ * Results join the same session cache as `patchId`. Throws if Git itself fails
+ * (including exceeding the output bound) so an audit can report an
+ * indeterminate result rather than silently treating every expected patch as
+ * absent.
+ */
+export async function patchIds(
+  cwd: string,
+  hashes: readonly string[]
+): Promise<Map<string, string | undefined>> {
+  for (const hash of hashes) {
+    if (!/^[0-9a-f]{40}$/i.test(hash)) {
+      throw new Error("patchIds: hashes must be full 40-hex commit ids");
+    }
+  }
+  const root = (await repoRoot(cwd)) ?? cwd;
+  const wanted = [...new Set(hashes.map((hash) => hash.toLowerCase()))];
+  const result = new Map<string, string | undefined>();
+  const missing: string[] = [];
+  for (const hash of wanted) {
+    const key = `${root}:${hash}`;
+    if (patchIdCache.has(key)) {
+      result.set(hash, patchIdCache.get(key));
+    } else {
+      missing.push(hash);
+    }
+  }
+  if (missing.length === 0) {
+    return result;
+  }
+
+  // `--no-walk --stdin` makes the hashes an explicit revision list; without it
+  // the batch would walk every ancestor of every hash. `--root` adds the diff
+  // of parent-less commits so their patch-id matches `diff-tree --root`.
+  // `--no-renames` is essential: `git log` enables rename detection by default
+  // (diff.renames), while `diff-tree` does not. Without it, a pure rename yields
+  // a different patch-id from the per-commit path, so a persisted lock created
+  // through `patchId` would silently fail to match an audited batch.
+  const diff = await runGit(
+    ["log", "--no-walk", "--stdin", "-p", "--no-color", "--root", "--no-renames"],
+    { cwd, input: `${missing.join("\n")}\n`, maxBuffer: PATCH_ID_BATCH_MAX_BUFFER }
+  );
+  if (diff.code !== 0) {
+    throw new Error(`patchIds: git log failed (${diff.stderr.trim() || `exit ${diff.code}`})`);
+  }
+  const ids = new Map<string, string>();
+  if (diff.stdout.trim()) {
+    const res = await runGit(["patch-id", "--stable"], {
+      cwd,
+      input: diff.stdout,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    if (res.code !== 0) {
+      throw new Error(`patchIds: git patch-id failed (${res.stderr.trim() || `exit ${res.code}`})`);
+    }
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const [id, commit] = line.trim().split(/\s+/);
+      if (id && commit) {
+        ids.set(commit.toLowerCase(), id);
+      }
+    }
+  }
+  for (const hash of missing) {
+    const id = ids.get(hash);
+    patchIdCache.set(`${root}:${hash}`, id);
+    result.set(hash, id);
+  }
+  return result;
+}
+
+export type CommitObjectPresence = "commit" | "missing" | "other";
+
+/**
+ * Checks many commit objects in one `git cat-file --batch-check` process.
+ *
+ * Used by the post-rewrite audit for locks that fall outside the complete
+ * rewritten segment. Their hashes were not replayed, so their existence proves
+ * this rewrite did not drop them; a missing object is inconclusive (it may have
+ * been pruned independently) and must be reported as an incomplete audit, never
+ * as a confirmed loss. One process regardless of lock count keeps a large lock
+ * set away from the mutation watchdog, unlike two `merge-base --is-ancestor`
+ * processes per hash.
+ *
+ * Throws when Git fails or its output does not line up one-for-one with the
+ * requested hashes; callers treat that as indeterminate.
+ */
+export async function commitObjectsPresence(
+  cwd: string,
+  hashes: readonly string[]
+): Promise<Map<string, CommitObjectPresence>> {
+  for (const hash of hashes) {
+    if (!/^[0-9a-f]{40}$/i.test(hash)) {
+      throw new Error("commitObjectsPresence: hashes must be full 40-hex commit ids");
+    }
+  }
+  const wanted = [...new Set(hashes.map((hash) => hash.toLowerCase()))];
+  const result = new Map<string, CommitObjectPresence>();
+  if (wanted.length === 0) {
+    return result;
+  }
+  const res = await runGit(["cat-file", "--batch-check"], {
+    cwd,
+    input: `${wanted.join("\n")}\n`,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (res.code !== 0) {
+    throw new Error(`commitObjectsPresence: git cat-file failed (${res.stderr.trim() || `exit ${res.code}`})`);
+  }
+  const lines = res.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+  if (lines.length !== wanted.length) {
+    throw new Error(
+      `commitObjectsPresence: expected ${wanted.length} cat-file lines, got ${lines.length}`
+    );
+  }
+  for (let i = 0; i < wanted.length; i++) {
+    const fields = lines[i].trim().split(/\s+/);
+    // `<oid> <type> <size>` for a present object, `<input> missing` otherwise.
+    const type = fields[1];
+    const presence: CommitObjectPresence =
+      type === "commit" ? "commit" : type === "missing" ? "missing" : "other";
+    result.set(wanted[i], presence);
+  }
+  return result;
 }

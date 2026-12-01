@@ -89,6 +89,129 @@ test("a moot record whose stash is gone clears silently with nothing to restore"
   assert.equal(git(cwd, ["stash", "list"]), "");
 });
 
+/** A 40-line file so appending at EOF does not disturb the stash's early hunk. */
+function longFile(marker: string): string {
+  const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+  lines[1] = `line 2 ${marker}`;
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * The reported defect: an amend moved the stash's base, so `apply --index`
+ * performs a three-way merge and exits 0, but the merged worktree can never be
+ * byte-identical to the snapshot. The old strict probe reported
+ * `worktree=missing unstaged=missing` forever, the banner never cleared, and the
+ * poll re-applied the already-successful merge every 1.5 s.
+ */
+test("a moved base treats a successful merged apply as restored and stops re-applying", async (t) => {
+  const cwd = createRepo();
+  cleanup(t, cwd);
+  commitFile(cwd, "f.txt", longFile("base"), "base");
+  const originalBase = git(cwd, ["rev-parse", "HEAD"]);
+
+  fs.writeFileSync(path.join(cwd, "f.txt"), longFile("stashed"), "utf8");
+  git(cwd, ["add", "f.txt"]);
+  const sha = await stashPush(cwd);
+  assert.ok(sha, "the staged change was stashed");
+  assert.equal(git(cwd, ["rev-parse", `${sha}^1`]), originalBase);
+
+  // Move the stash base by amending at EOF. The stash still records the old
+  // base, so applying it is a merge, not a byte-for-byte restore.
+  fs.writeFileSync(path.join(cwd, "f.txt"), `${longFile("base")}new tail\n`, "utf8");
+  git(cwd, ["add", "f.txt"]);
+  git(cwd, ["commit", "--amend", "--no-edit"]);
+  const appliedOnto = git(cwd, ["rev-parse", "HEAD"]);
+  assert.notEqual(appliedOnto, originalBase, "the base moved before the apply");
+
+  const outcome = await reconcilePendingStash(cwd, sha);
+  assert.equal(outcome.kind, "restored", "exit 0 on a moved base is a successful restore");
+  assert.match(
+    outcome.kind === "restored" ? outcome.detail : "",
+    /三方合并/,
+    "the outcome records why strict snapshot equality could not hold"
+  );
+  assert.deepEqual(
+    outcome.kind === "restored" ? outcome.stashRemoved : undefined,
+    [{ status: "removed", kind: "removed", sha, name: "stash@{0}" }],
+    "the extension's own applied entry is removed"
+  );
+  assert.equal(git(cwd, ["stash", "list"]), "", "the poll has nothing left to re-apply");
+  const restored = fs.readFileSync(path.join(cwd, "f.txt"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(restored, /line 2 stashed/, "the stashed change is in the worktree");
+  assert.match(restored, /new tail/, "the moved base content is preserved");
+
+  // A second pass (the next poll) is already resolved and never applies again.
+  const second = await reconcilePendingStash(cwd, sha);
+  assert.equal(second.kind, "resolved");
+});
+
+test("a moved base restores staged and untracked snapshot parts together", async (t) => {
+  const cwd = createRepo();
+  cleanup(t, cwd);
+  commitFile(cwd, "f.txt", longFile("base"), "base");
+  const originalBase = git(cwd, ["rev-parse", "HEAD"]);
+
+  // A snapshot with both parts the extension records: an index change and an
+  // untracked file. The moved-base merge path must verify both, not just the
+  // tracked worktree, before it removes the only recovery copy.
+  fs.writeFileSync(path.join(cwd, "f.txt"), longFile("stashed"), "utf8");
+  git(cwd, ["add", "f.txt"]);
+  fs.writeFileSync(path.join(cwd, "untracked.txt"), "untracked content\n", "utf8");
+  const sha = await stashPush(cwd);
+  assert.ok(sha, "the staged + untracked snapshot was stashed");
+  assert.equal(git(cwd, ["rev-parse", `${sha}^1`]), originalBase);
+
+  fs.writeFileSync(path.join(cwd, "f.txt"), `${longFile("base")}new tail\n`, "utf8");
+  git(cwd, ["add", "f.txt"]);
+  git(cwd, ["commit", "--amend", "--no-edit"]);
+  assert.notEqual(git(cwd, ["rev-parse", "HEAD"]), originalBase, "the base moved");
+
+  const outcome = await reconcilePendingStash(cwd, sha);
+  assert.equal(outcome.kind, "restored", "both snapshot parts are verifiably back");
+  assert.match(
+    outcome.kind === "restored" ? outcome.detail : "",
+    /三方合并/,
+    "the moved base is why byte equality cannot be the criterion"
+  );
+  assert.equal(
+    fs.readFileSync(path.join(cwd, "untracked.txt"), "utf8").replace(/\r\n/g, "\n"),
+    "untracked content\n",
+    "the untracked part is restored"
+  );
+  assert.deepEqual(
+    git(cwd, ["diff", "--cached", "--name-only"]).split("\n").filter(Boolean),
+    ["f.txt"],
+    "the staged part is back in the index"
+  );
+  assert.match(
+    fs.readFileSync(path.join(cwd, "f.txt"), "utf8").replace(/\r\n/g, "\n"),
+    /line 2 stashed/,
+    "the staged edit is in the worktree"
+  );
+  assert.equal(git(cwd, ["stash", "list"]), "", "only the plugin's own entry is removed, and it is gone");
+});
+
+test("a conflicting apply on a moved base stays pending and keeps the stash", async (t) => {
+  const cwd = createRepo();
+  cleanup(t, cwd);
+  commitFile(cwd, "f.txt", longFile("base"), "base");
+
+  fs.writeFileSync(path.join(cwd, "f.txt"), longFile("stashed"), "utf8");
+  git(cwd, ["add", "f.txt"]);
+  const sha = await stashPush(cwd);
+  assert.ok(sha, "the staged change was stashed");
+
+  // The amend edits the same line the stash edits, so the apply must conflict
+  // rather than merge. A non-zero exit is never accepted as restored.
+  fs.writeFileSync(path.join(cwd, "f.txt"), longFile("amended"), "utf8");
+  git(cwd, ["add", "f.txt"]);
+  git(cwd, ["commit", "--amend", "--no-edit"]);
+
+  const outcome = await reconcilePendingStash(cwd, sha);
+  assert.equal(outcome.kind, "pending", "a conflicting apply is not a restore");
+  assert.deepEqual(stashShaSet(cwd), [sha], "the only copy of the stash is kept");
+});
+
 test("a fresh snapshot is restored once and its entry is then removed", async (t) => {
   const cwd = createRepo();
   cleanup(t, cwd);

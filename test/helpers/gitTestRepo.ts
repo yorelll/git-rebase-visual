@@ -58,6 +58,46 @@ export function removeRepo(cwd: string): void {
 }
 
 /**
+ * Creates a linear chain of `count` commits in one `git fast-import` process.
+ *
+ * Audit tests need histories larger than the scan cap. Creating those through
+ * `commitFile` costs roughly a second per real Git process on this machine, so a
+ * 512-commit fixture would dominate the suite. fast-import writes all objects
+ * and commits once; each commit adds one unique small file, giving it a real,
+ * distinct patch for patch-id computation. Returns full hashes oldest-first.
+ */
+export function commitChainFast(
+  cwd: string,
+  count: number,
+  prefix = "chain",
+  authorTimestampBase = 1700000000
+): string[] {
+  const branch = git(cwd, ["symbolic-ref", "--short", "HEAD"]);
+  let stream = "";
+  for (let i = 0; i < count; i++) {
+    const body = `content ${i}\n`;
+    const message = `chain commit ${i}`;
+    stream += `commit refs/heads/${branch}\n`;
+    stream += `author Chain <chain@example.com> ${authorTimestampBase + i} +0000\n`;
+    stream += `committer Chain <chain@example.com> ${authorTimestampBase + i} +0000\n`;
+    stream += `data ${Buffer.byteLength(message)}\n${message}\n`;
+    stream += `M 100644 inline ${prefix}-${i}.txt\ndata ${Buffer.byteLength(body)}\n${body}\n`;
+  }
+  stream += "done\n";
+  // `--force` lets a caller intentionally replay a rewritten chain onto the same
+  // branch (the P2-1 fixture needs new commit ids for the same patches).
+  execFileSync("git", ["fast-import", "--force", "--quiet"], { cwd, input: stream, encoding: "utf8" });
+  // fast-import updates refs and objects but not the index/worktree; sync them so
+  // later provider refreshes see a clean repository.
+  git(cwd, ["reset", "--hard", "-q", "HEAD"]);
+  const hashes = git(cwd, ["rev-list", "--reverse", "HEAD"]).split("\n").filter(Boolean);
+  if (hashes.length !== count) {
+    throw new Error(`commitChainFast: expected ${count} commits, got ${hashes.length}`);
+  }
+  return hashes;
+}
+
+/**
  * Aborts any in-progress rebase and deletes the repo.
  *
  * `git rebase --abort` refuses when an untracked file would be overwritten by

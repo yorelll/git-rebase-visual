@@ -14,6 +14,64 @@ import { setDiagnosticsLogger, warnDiagnostic } from "./diagnostics/diagnostics"
 /** The log-location note is said once per extension-host session, not per click. */
 let legacyLogHintShown = false;
 
+/** Host surface `openSessionLogs` needs; extracted so the remote branch is testable. */
+export interface LogsUi {
+  /** `vscode.env.remoteName`: defined on SSH/WSL/container/dev-tunnel windows. */
+  remoteName: string | undefined;
+  /** Opens a file in an editor. Always runs in the extension host (remote or local). */
+  openInEditor(file: string): Promise<void>;
+  /** `revealFileInOS`; only valid locally. */
+  revealFolder(folder: string): Promise<void>;
+  /** `env.openExternal`; only valid locally. */
+  openFolder(folder: string): Promise<void>;
+  showInfo(message: string): void;
+  logFailure(message: string): void;
+}
+
+/**
+ * Opens the current session log where the user can actually see it.
+ *
+ * In a remote window (SSH, WSL, container, dev tunnel) the extension runs on the
+ * remote machine while the UI runs on the client. `revealFileInOS` and
+ * `openExternal` are forwarded to the client, so a remote path such as
+ * `/home/user/.config/...` does not exist there and both calls fail silently;
+ * the old code still showed the path as if it had opened. `showTextDocument`
+ * runs in the extension host and streams the file into a local editor tab, so it
+ * is the only branch that works remotely. Locally the OS reveal is still the
+ * better affordance (it opens the containing folder, not just one file), and the
+ * constant info message remains a fallback that names the path either way.
+ */
+export async function openSessionLogs(
+  logger: Pick<FileLogger, "path" | "ensureDirectory">,
+  ui: LogsUi
+): Promise<void> {
+  const folder = logger.ensureDirectory();
+  if (ui.remoteName !== undefined) {
+    const file = logger.path;
+    try {
+      await ui.openInEditor(file);
+    } catch (error) {
+      // Do not swallow this: if the editor cannot open, the path is the only
+      // actionable information the user has, and the info message below carries
+      // it. The failure itself still belongs in the log.
+      ui.logFailure(`远程窗口无法打开日志文件 ${file}: ${String((error as any)?.message ?? error)}`);
+    }
+    ui.showInfo(`Git Rebase Visual 日志（远程）：${file}`);
+    return;
+  }
+  try {
+    await ui.revealFolder(folder);
+  } catch {
+    // `revealFileInOS` needs a file on some hosts; fall back to the folder.
+    try {
+      await ui.openFolder(folder);
+    } catch {
+      ui.logFailure(`无法打开日志目录 ${folder}`);
+    }
+  }
+  ui.showInfo(`Git Rebase Visual 日志：${folder}`);
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const version = String(context.extension?.packageJSON?.version ?? "0.0.0");
   const extensionPath = context.extension?.extensionPath ?? context.extensionUri?.fsPath ?? "unknown";
@@ -100,20 +158,22 @@ export function activate(context: vscode.ExtensionContext): void {
           `日志目录自 0.8.1 起位于 ${logDirectory(version)}；0.8.1 之前的日志在 ${legacyLogRoot()} 下（按当时的版本分子目录），旧文件仍保留在那里。`
         );
       }
-      // The folder is created lazily, so make sure it exists before revealing.
-      const folder = logger.ensureDirectory();
-      const uri = vscode.Uri.file(folder);
-      try {
-        await vscode.commands.executeCommand("revealFileInOS", uri);
-      } catch {
-        // `revealFileInOS` needs a file on some hosts; fall back to the folder.
-        try {
-          await vscode.env.openExternal(uri);
-        } catch {
-          warnDiagnostic("logs", `无法打开日志目录 ${folder}`);
-        }
-      }
-      void vscode.window.showInformationMessage(`Git Rebase Visual 日志：${folder}`);
+      await openSessionLogs(logger, {
+        remoteName: vscode.env.remoteName,
+        openInEditor: async (file) => {
+          await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
+        },
+        revealFolder: async (folder) => {
+          await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(folder));
+        },
+        openFolder: async (folder) => {
+          await vscode.env.openExternal(vscode.Uri.file(folder));
+        },
+        showInfo: (message) => {
+          void vscode.window.showInformationMessage(message);
+        },
+        logFailure: (message) => warnDiagnostic("logs", message),
+      });
     }),
     vscode.commands.registerCommand("gitRebaseVisual.forceReleaseMutation", () =>
       provider.forceReleaseMutationLock()

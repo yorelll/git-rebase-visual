@@ -1,5 +1,10 @@
 import type { Memento } from "vscode";
-import { patchId } from "../git/commitLog";
+import {
+  commitObjectsPresence,
+  patchId,
+  patchIds,
+  type CommitObjectPresence,
+} from "../git/commitLog";
 
 const KEY = "gitRebaseVisual.locks.v2";
 
@@ -119,5 +124,21 @@ export class LockStore {
    */
   computePatchId(cwd: string, hash: string): Promise<string | undefined> {
     return patchId(cwd, hash);
+  }
+
+  /**
+   * Computes patch-ids for a batch of commits (helper so callers don't import
+   * both). Used by the lock audit so one Git pass covers a whole scanned side.
+   */
+  computePatchIds(cwd: string, hashes: readonly string[]): Promise<Map<string, string | undefined>> {
+    return patchIds(cwd, hashes);
+  }
+
+  /** Checks many commit objects in one Git process for the out-of-range audit. */
+  checkCommitObjects(
+    cwd: string,
+    hashes: readonly string[]
+  ): Promise<Map<string, CommitObjectPresence>> {
+    return commitObjectsPresence(cwd, hashes);
   }
 }

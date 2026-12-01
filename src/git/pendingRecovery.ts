@@ -689,17 +689,27 @@ export async function stashPresence(cwd: string, sha: string): Promise<StashPres
  * A refusal or non-zero exit from `stashRemoveBySha` is reported, never retried:
  * retrying a destructive step on a state that just refused it is how a "keep
  * everything" path turns into a "delete the wrong thing" path.
+ *
+ * `confirmation` names the evidence that justifies removal. The default is the
+ * strict `complete` probe. `"successful-apply"` is only for the moved-base
+ * shape: `git stash apply --index` exited 0 after a three-way merge, so the
+ * content is in the index/worktree but can never compare byte-identically with
+ * the stash tree. Exit 0 from that merge is a positive confirmation, and the
+ * entry is one this extension created (the record keys it); it is therefore
+ * safe to remove. This mode still requires `listed === true`, so it can never
+ * delete an entry it cannot see or a user's entry (which has no such record).
  */
 async function removeOwnStash(
   cwd: string,
   sha: string,
-  presence: StashPresence
+  presence: StashPresence,
+  confirmation: "presence" | "successful-apply" = "presence"
 ): Promise<StashRemoval[]> {
   if (presence.listed !== true) {
     return [];
   }
   const name = await stashNameForSha(cwd, sha);
-  if (!presence.complete) {
+  if (confirmation === "presence" && !presence.complete) {
     return [
       {
         status: "kept",
@@ -881,19 +891,51 @@ export async function stagedSnapshotInHead(
 /**
  * Applies a stash's original index without removing it, then verifies content.
  *
- * Both signals are required. The presence probe answers "is every blob present",
- * which is a *content* question; it cannot see a merge the apply could not write
- * into the index. `git stash apply --index` exits non-zero with
+ * Both signals are required for `ok`. The presence probe answers "is every blob
+ * present", which is a *content* question; it cannot see a merge the apply could
+ * not write into the index. `git stash apply --index` exits non-zero with
  * "COULD NOT WRITE INDEX ... needs merge" in exactly that case while the content
  * probe still reports complete (the worktree holds both sides), so trusting
  * presence alone would clear the record and leave the index mid-conflict with no
  * banner left to explain it. The exit code is the only evidence the index is
  * actually coherent, so a non-zero exit keeps the record pending.
+ *
+ * The base check exists for the opposite shape: the stash was created on an
+ * older commit and the base has since been rewritten (the append path amends
+ * the target). `git stash apply --index` then performs a three-way merge, exits
+ * 0 and prints `Auto-merging ...`; the merged result necessarily differs from
+ * the stashed tree, so `presence.complete` can never become true. Without this
+ * signal that successful apply was re-applied on every poll and the banner never
+ * cleared. `exitOk && baseMoved` is the positive confirmation for that shape;
+ * the caller decides whether it is enough (autostash restore: yes; append
+ * recovery: still requires the strict presence check).
  */
 async function applyIndex(
   cwd: string,
   sha: string
-): Promise<{ ok: boolean; message: string; presence: StashPresence }> {
+): Promise<{
+  ok: boolean;
+  exitOk: boolean;
+  baseMoved: boolean;
+  snapshotBase?: string;
+  appliedOnto?: string;
+  message: string;
+  presence: StashPresence;
+}> {
+  // Read both sides before applying: the apply must not be able to move the
+  // base and make the comparison trivially false. The sha is validated so the
+  // revision expression can never be option-shaped (it comes from persisted
+  // state, not directly from the webview).
+  let appliedOnto: string | undefined;
+  let snapshotBase: string | undefined;
+  if (/^[0-9a-f]{40}$/i.test(sha)) {
+    const [head, base] = await Promise.all([
+      runGit(["rev-parse", "HEAD"], { cwd }),
+      runGit(["rev-parse", `${sha}^1`], { cwd }),
+    ]);
+    appliedOnto = head.code === 0 ? head.stdout.trim() : undefined;
+    snapshotBase = base.code === 0 ? base.stdout.trim() : undefined;
+  }
   const res = await runGit(
     ["stash", "apply", "--index", sha],
     { cwd }
@@ -901,6 +943,10 @@ async function applyIndex(
   const presence = await stashPresence(cwd, sha);
   return {
     ok: res.code === 0 && presence.complete,
+    exitOk: res.code === 0,
+    baseMoved: !!appliedOnto && !!snapshotBase && appliedOnto !== snapshotBase,
+    snapshotBase,
+    appliedOnto,
     message: (res.stderr || res.stdout).trim(),
     presence,
   };
@@ -968,13 +1014,28 @@ export async function reconcilePendingStash(
   }
 
   const applied = await applyIndex(cwd, sha);
-  if (!applied.ok) {
+  // A moved base turns `apply --index` into a three-way merge. Exit 0 is the
+  // only obtainable positive evidence: demanding byte equality with the stash
+  // tree would keep this record (and its banner) pending forever, and re-apply
+  // the already-successful merge on every poll. The successful apply is itself
+  // recorded as the settled outcome, so the retry stops here.
+  const merged = applied.exitOk && applied.baseMoved && !applied.ok;
+  if (!applied.ok && !merged) {
     return {
       kind: "pending",
       reason: `apply --index 未能在工作区复现完整内容：${applied.message || "未知原因"}`,
       stashSha: sha,
       detail: `${detail} after=${presenceDetail(applied.presence)}`,
       presence: applied.presence,
+    };
+  }
+  if (merged) {
+    return {
+      kind: "restored",
+      detail:
+        `已通过三方合并恢复 autostash 内容（快照基线 ${applied.snapshotBase?.slice(0, 10) ?? "unknown"}`
+        + ` → ${applied.appliedOnto?.slice(0, 10) ?? "unknown"}；${presenceDetail(applied.presence)}）`,
+      stashRemoved: await removeOwnStash(cwd, sha, applied.presence, "successful-apply"),
     };
   }
   return {
