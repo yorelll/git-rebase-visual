@@ -776,7 +776,7 @@ test("KNOWN BOUNDARY: a 1s+ press applies the held state and its release no long
  *      unstage.
  *
  * The old draft-only entry (`AI 仅生成 message（不提交）`) is gone from both the
- * edit-stop banner and 更多提交选项. This matrix keeps the per-state coverage the
+ * edit-stop banner and the Changes file list. This matrix keeps the per-state coverage the
  * old draft-entry test provided (idle with all/none/mixed staged, paused,
  * conflict, edit stop) but now asserts the absence of that entry and the exact
  * payloads of the two allowed ones. It is deliberately per region: a paused edit
@@ -826,9 +826,9 @@ test("only the two allowed AI compose entries exist in every UI state", () => {
       Object.assign(next, item.extra);
       view.postState(next);
 
-      // The draft-only entry is gone everywhere, including 更多提交选项 and the
-      // edit-stop banner.
-      assert.deepEqual(draftButtons("#changes"), [], `${item.name}: no draft-only entry in Changes/更多提交选项`);
+      // The draft-only entry is gone everywhere, including the Changes file
+      // list and the edit-stop banner.
+      assert.deepEqual(draftButtons("#changes"), [], `${item.name}: no draft-only entry in Changes/查看改动文件`);
       assert.deepEqual(draftButtons("#banner"), [], `${item.name}: no draft-only entry in the banner`);
       assert.deepEqual(aiButtons("#banner"), [], `${item.name}: no AI action in the banner, even at an edit stop`);
 
@@ -950,7 +950,7 @@ test("locked run summary is compact and removes the expanded long rail", () => {
     view.postState(next);
     const run = view.dom.window.document.querySelector(".locked-run") as HTMLDetailsElement;
     const summary = run.querySelector("summary")!;
-    assert.match(summary.textContent ?? "", /^🔒 : 3 lock · no push · la ×1 · sa ×1 · yu ×1$/);
+    assert.match(summary.textContent ?? "", /^🔒 3 个已锁定 commit · 不会被推送 · lawrence_lv 1 \/ sally_peng 1 \/ yucheng_xiang 1$/);
     assert.doesNotMatch(summary.textContent ?? "", /[a-f0-9]{8}/i);
     assert.match(summary.getAttribute("aria-label") ?? "", /lawrence_lv/);
     run.open = true;
@@ -972,7 +972,7 @@ test("a locked run holding a not-yet-replayed commit says so after the author li
     const summary = (view.dom.window.document.querySelector(".locked-run summary"))!;
     assert.match(
       summary.textContent ?? "",
-      /^🔒 : 3 lock · no push · la ×1 · sa ×1 · yu ×1 · replay$/,
+      /^🔒 3 个已锁定 commit · 不会被推送 · lawrence_lv 1 \/ sally_peng 1 \/ yucheng_xiang 1 · 含待重放 commit$/,
       "the replay suffix follows the authors, separated by the same dot"
     );
     // The accessible name must carry the same fact; the row labels already say
@@ -1406,25 +1406,32 @@ test("the error banner is a tab stop only while it actually overflows", () => {
   try {
     const doc = view.dom.window.document;
     const banner = doc.getElementById("banner")!;
+    const body = () => banner.querySelector<HTMLElement>(".banner-body")!;
     // jsdom has no layout, so the scroll geometry the CSS would produce at a
-    // real viewport is supplied explicitly. `updateBannerFocusability` reads
-    // exactly these two numbers.
+    // real viewport is supplied explicitly. The body is rebuilt on every state
+    // change, so the getters live on the prototype and only answer for it.
     let scrollHeight = 400;
-    Object.defineProperty(banner, "scrollHeight", { configurable: true, get: () => scrollHeight });
-    Object.defineProperty(banner, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(view.dom.window.HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLElement) { return this.classList?.contains("banner-body") ? scrollHeight : 0; },
+    });
+    Object.defineProperty(view.dom.window.HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) { return this.classList?.contains("banner-body") ? 200 : 0; },
+    });
 
     view.postState({ ...state([a], 7), error: "fatal: " + "long ".repeat(200) });
-    assert.equal(banner.getAttribute("tabindex"), "0", "an overflowing banner is keyboard reachable");
-    banner.focus();
-    assert.equal(doc.activeElement, banner, "the banner can hold focus");
-    // A still-overflowing banner must keep focus across a content change.
+    assert.equal(body().getAttribute("tabindex"), "0", "an overflowing banner body is keyboard reachable");
+    body().focus();
+    assert.equal(doc.activeElement, body(), "the scroll body can hold focus");
+    // A still-overflowing body must keep focus across a content change.
     view.postState({ ...state([a], 8), error: "fatal: " + "long ".repeat(200) + "again" });
-    assert.equal(doc.activeElement, banner, "focus survives a banner rebuild while it still scrolls");
+    assert.equal(doc.activeElement, body(), "focus survives a banner rebuild while it still scrolls");
 
-    // Once the content fits, the banner must leave the tab order.
+    // Once the content fits, the body must leave the tab order.
     scrollHeight = 120;
     view.postState({ ...state([a], 9), error: "fatal: a short failure" });
-    assert.equal(banner.hasAttribute("tabindex"), false, "a fitting banner is not a tab stop");
+    assert.equal(body().hasAttribute("tabindex"), false, "a fitting banner body is not a tab stop");
   } finally {
     view.close();
   }
@@ -1598,7 +1605,8 @@ test("an irrelevant state change leaves the banner live region untouched", async
     const banner = doc.getElementById("banner")!;
     const withError = { ...state([a, b, c], 7), error: "fatal: the same failure" };
     view.postState(withError);
-    const textNode = banner.firstChild;
+    const body = banner.querySelector(".banner-body")!;
+    const textNode = body.firstChild;
     const records: MutationRecord[] = [];
     const observer = new view.dom.window.MutationObserver((list) => records.push(...list));
     observer.observe(banner, { childList: true, subtree: true, characterData: true });
@@ -1608,7 +1616,7 @@ test("an irrelevant state change leaves the banner live region untouched", async
     await new Promise((resolve) => setTimeout(resolve, 0));
     observer.disconnect();
     assert.deepEqual(records, [], "the banner live region was not rewritten");
-    assert.equal(banner.firstChild, textNode, "the same text node is kept, not replaced");
+    assert.equal(body.firstChild, textNode, "the same text node is kept, not replaced");
     assert.equal(banner.textContent, "fatal: the same failure");
   } finally {
     view.close();
@@ -1620,19 +1628,26 @@ test("resize re-evaluates whether the banner is a tab stop", () => {
   try {
     const doc = view.dom.window.document;
     const banner = doc.getElementById("banner")!;
+    const body = () => banner.querySelector<HTMLElement>(".banner-body")!;
     let scrollHeight = 400;
-    Object.defineProperty(banner, "scrollHeight", { configurable: true, get: () => scrollHeight });
-    Object.defineProperty(banner, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(view.dom.window.HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLElement) { return this.classList?.contains("banner-body") ? scrollHeight : 0; },
+    });
+    Object.defineProperty(view.dom.window.HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) { return this.classList?.contains("banner-body") ? 200 : 0; },
+    });
     view.postState({ ...state([a], 7), error: "fatal: " + "long ".repeat(200) });
-    assert.equal(banner.getAttribute("tabindex"), "0", "overflowing at the initial size");
+    assert.equal(body().getAttribute("tabindex"), "0", "overflowing at the initial size");
     // A viewport change does not change the state; only the resize listener can
     // re-decide. Shrinking the content below the box must remove the tab stop.
     scrollHeight = 120;
     view.dom.window.dispatchEvent(new view.dom.window.Event("resize"));
-    assert.equal(banner.hasAttribute("tabindex"), false, "resize removed a no-longer-needed tab stop");
+    assert.equal(body().hasAttribute("tabindex"), false, "resize removed a no-longer-needed tab stop");
     scrollHeight = 400;
     view.dom.window.dispatchEvent(new view.dom.window.Event("resize"));
-    assert.equal(banner.getAttribute("tabindex"), "0", "resize restored the tab stop when it overflows again");
+    assert.equal(body().getAttribute("tabindex"), "0", "resize restored the tab stop when it overflows again");
   } finally {
     view.close();
   }
@@ -2009,6 +2024,172 @@ test("an empty timeline has no listbox (documented exception to the reachable-co
     // plain "没有可显示的 commit。" text is the whole surface.
     assert.equal(doc.querySelector("#list [role=listbox]"), null, "no empty listbox is invented");
     assert.equal(doc.querySelector("#list .empty")?.textContent, "没有可显示的 commit。");
+  } finally {
+    view.close();
+  }
+});
+
+// -------------------------------------------------- F5 #3: menu origin/focus
+test("a keyboard menu anchors to the rebuilt row and restores focus by hash", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(state([a, b, c], 7));
+    const oldRow = view.row(b);
+    // The re-render replaces this node. A stale node reports the old (0,0)-style
+    // rect; the live row reports a different one, so the menu position tells the
+    // two paths apart.
+    Object.defineProperty(oldRow, "getBoundingClientRect", {
+      configurable: true,
+      value: () => ({ left: 0, top: 0, right: 8, bottom: 4, width: 8, height: 4 }),
+    });
+    Object.defineProperty(view.dom.window.HTMLElement.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value(this: HTMLElement) {
+        if (this.classList?.contains("commit")) return { left: 120, top: 250, right: 320, bottom: 300, width: 200, height: 50 };
+        return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      },
+    });
+    oldRow.focus();
+    oldRow.dispatchEvent(new view.dom.window.KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true }));
+    const menu = doc.getElementById("menu")!;
+    assert.equal(menu.classList.contains("hidden"), false, "the menu opened");
+    assert.equal(menu.style.left, "128px", "the menu anchors beside the live row, not the detached one");
+    assert.equal(menu.style.top, "300px", "the menu anchors below the live row");
+    menu.dispatchEvent(new view.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(doc.activeElement, view.row(b), "Escape returns focus to the surviving row with the same hash");
+  } finally {
+    view.close();
+  }
+});
+
+test("a pointer menu restores focus to the rebuilt row when Escape closes it", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(state([a, b, c], 7));
+    view.row(b).dispatchEvent(mouseEvent(view.dom.window, "contextmenu", { clientX: 100, clientY: 200 }));
+    const menu = doc.getElementById("menu")!;
+    assert.equal(menu.classList.contains("hidden"), false, "the pointer menu opened");
+    assert.equal(menu.style.left, "100px", "a pointer menu still opens at the pointer");
+    assert.equal(menu.style.top, "200px", "a pointer menu still opens at the pointer");
+    menu.dispatchEvent(new view.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(doc.activeElement, view.row(b), "Escape restores the pointer target row");
+  } finally {
+    view.close();
+  }
+});
+
+// ------------------------------------------------ F5 #8: banner disabled actions
+test("disabled amend/new banner actions stay in the tab order and explain why", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    const base = state([a, b, c], 7);
+    view.postState({
+      ...base,
+      rebaseInProgress: true,
+      pausedReason: "edit",
+      stoppedAt: c,
+      totalSteps: 3,
+      completedSteps: 1,
+      hasStaged: false,
+      stagedCount: 0,
+      unstagedCount: 0,
+      changes: [],
+    });
+    const banner = doc.getElementById("banner")!;
+    for (const action of ["amend-commit", "new-commit"]) {
+      const button = banner.querySelector(`[data-action="${action}"]`) as HTMLButtonElement;
+      assert.ok(button, `${action} exists`);
+      assert.equal(button.disabled, false, `${action} is not natively disabled`);
+      assert.equal(button.getAttribute("aria-disabled"), "true", `${action} is aria-disabled`);
+      assert.equal(button.tabIndex, 0, `${action} is reachable with Tab`);
+      assert.match(button.getAttribute("aria-description") ?? "", /暂存/, `${action} exposes its reason as a description`);
+      assert.match(button.title, /暂存/, `${action} keeps the reason in the pointer tooltip`);
+      button.focus();
+      button.click();
+    }
+    assert.deepEqual(view.messages.filter((message) => message.type === "openCompose"), [], "a disabled action posts nothing");
+  } finally {
+    view.close();
+  }
+});
+
+// ------------------------------------------- F5 #7: banner structure
+test("banner actions live outside the scrolling diagnostic body", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    const base = state([a, b, c], 7);
+    view.postState({
+      ...base,
+      rebaseInProgress: true,
+      pausedReason: "conflict",
+      stoppedAt: c,
+      conflictCount: 2,
+      conflictFiles: ["src/a.ts", "src/b.ts"],
+      totalSteps: 3,
+      completedSteps: 1,
+    });
+    const banner = doc.getElementById("banner")!;
+    const body = banner.querySelector(".banner-body");
+    const footer = banner.querySelector(".banner-footer");
+    assert.ok(body, "the diagnostic content has its own scroll body");
+    assert.ok(footer, "the actions have a fixed footer");
+    assert.equal(banner.querySelector(".banner-actions")?.parentElement, footer, "the rebase actions sit in the footer");
+    assert.equal(body!.contains(banner.querySelector(".banner-actions")), false, "the actions are not inside the scroll body");
+    assert.deepEqual([...banner.querySelectorAll(".banner-actions .btn")].map((button) => button.textContent), ["Continue", "Skip（丢弃 patch）", "Abort"]);
+    // The error banner has no action footer but must still place its text in a
+    // body the banner can scroll independently.
+    view.postState({ ...base, rebaseInProgress: false, error: "git failed" });
+    assert.equal(doc.querySelector("#banner > .banner-body")?.textContent, "git failed", "the error text sits in the scroll body");
+  } finally {
+    view.close();
+  }
+});
+
+// --------------------------------------------------- F5 #9/#10: copy
+test("the locked-run summary is Chinese and matches its accessible description", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    const names = ["lawrence", "Sally", "Yan"];
+    const base = state([a, b, c], 7);
+    view.postState({
+      ...base,
+      collapseLockedRuns: true,
+      commits: (base.commits as Array<Record<string, unknown>>)
+        .map((commit, index) => ({ ...commit, locked: true, author: names[index] })),
+    });
+    const summary = doc.querySelector("details.locked-run > summary")!;
+    const visible = summary.textContent ?? "";
+    assert.match(visible, /3 个已锁定 commit/, "the count is written in the UI language");
+    assert.match(visible, /不会被推送/, "the no-push guarantee is written in the UI language");
+    assert.match(visible, /lawrence 1/);
+    assert.match(visible, /Sally 1/);
+    assert.match(visible, /Yan 1/);
+    assert.doesNotMatch(visible, /\block\b|no push|×/, "no English fragments or count glyphs remain");
+    assert.match(summary.getAttribute("aria-label") ?? "", /3 个 commit/, "the accessible name describes the same run");
+  } finally {
+    view.close();
+  }
+});
+
+test("the expanded changes list is labelled for what it actually shows", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState({
+      ...state([a, b, c], 7),
+      hasStaged: true,
+      stagedCount: 1,
+      changes: [{ path: "src/a.ts", indexKind: "modify", worktreeKind: null, staged: true, unstaged: false }],
+    });
+    const summary = doc.querySelector(".changes-more > summary")!;
+    assert.equal(summary.textContent, "查看改动文件", "the visible label describes the file list");
+    assert.equal(summary.getAttribute("title"), "查看改动文件", "the pointer tooltip uses the same label");
+    assert.equal(summary.getAttribute("aria-label"), "查看改动文件", "the accessible name uses the same label");
   } finally {
     view.close();
   }

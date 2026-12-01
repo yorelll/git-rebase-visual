@@ -74,13 +74,14 @@ function findVSCodeRoot() {
     "/Applications/Visual Studio Code.app/Contents/Resources/app",
   ].filter(Boolean);
   const found = candidates.find((candidate) => fs.existsSync(path.join(candidate, "extensions/theme-defaults/themes")));
-  if (!found) throw new Error("VS Code not found; set VSCODE_APP_PATH to its `resources/app` directory");
+  // Importing this module for the parser tests must not require a VS Code
+  // installation. Only the rendering entry point needs the themes and bundle.
   return found;
 }
 
 const vscodeRoot = findVSCodeRoot();
-const themeDir = path.join(vscodeRoot, "extensions/theme-defaults/themes");
-const workbenchBundle = path.join(vscodeRoot, "out/vs/workbench/workbench.desktop.main.js");
+const themeDir = vscodeRoot ? path.join(vscodeRoot, "extensions/theme-defaults/themes") : "";
+const workbenchBundle = vscodeRoot ? path.join(vscodeRoot, "out/vs/workbench/workbench.desktop.main.js") : "";
 
 // ---------------------------------------------------------------- markup
 
@@ -165,63 +166,213 @@ function loadTheme(name, seen = new Set()) {
  * or reuse another registration through a variable (`charts.blue` is `mf`,
  * which is the `editorInfo.foreground` registration).
  */
-function readColorDefaults() {
+function readColorDefaults(options = {}) {
   const cacheFile = path.join(outDir, ".vscode-color-defaults.json");
-  if (!fs.existsSync(workbenchBundle)) return {};
-  const stamp = fs.statSync(workbenchBundle).mtimeMs;
-  if (fs.existsSync(cacheFile)) {
+  const sourceOverride = options.source;
+  if (!sourceOverride && !fs.existsSync(workbenchBundle)) return {};
+  const stamp = sourceOverride ? 0 : fs.statSync(workbenchBundle).mtimeMs;
+  if (!sourceOverride && fs.existsSync(cacheFile)) {
     const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-    // `version` guards against reusing a cache written before extension colours
-    // and bundle constants were added to the resolver.
-    if (cached.version === 2 && cached.stamp === stamp) return cached.defaults;
+    // `version` guards against reusing a cache written before extension colours,
+    // bundle constants and the terminal ANSI map were added to the resolver.
+    if (cached.version === 8 && cached.stamp === stamp) return cached.defaults;
   }
-  const source = fs.readFileSync(workbenchBundle, "utf8");
-  const spec = String.raw`(?:\{[^{}]{0,800}\}|[A-Za-z_$][\w$]*)`;
-  const idPattern = String.raw`[a-zA-Z][\w-]*(?:\.[\w-]+)+|focusBorder|foreground|contrastBorder|descriptionForeground|errorForeground`;
+  const source = sourceOverride ?? fs.readFileSync(workbenchBundle, "utf8");
+  // A spec is an object literal or a colour expression, not just a bare
+  // identifier: `he.white`, `he.fromHex("#0F4A85").transparent(.1)`,
+  // `gt(yi,.7)` and `Uw(Cv,.2)` all occur as the second `V(...)` argument.
+  const spec = String.raw`(?:\{[^{}]{0,800}\}|[A-Za-z_$][\w$]*(?:\([^()]*\))?(?:\.[A-Za-z_$][\w$]*(?:\([^()]*\))?)*)`;
+  const idPattern = String.raw`[a-zA-Z][\w-]*(?:\.[\w-]+)+|focusBorder|foreground|contrastBorder|descriptionForeground|disabledForeground|errorForeground`;
   // The trailing `h(id, fallback)` is not always present (`debugTokenExpression`
   // is followed by its description string), so it must not be part of the match.
-  const registration = new RegExp(String.raw`([A-Za-z_$][\w$]*)\(\s*"(${idPattern})"\s*,\s*(${spec})`, "g");
-  // Colours are sometimes written as bundle constants (`he.white`) rather than
-  // literals; `list.activeSelectionForeground` — which `menu.selectionForeground`
-  // aliases — is exactly that case, and missing it makes selected menu text look
-  // unreadable in the render while VS Code shows white.
+  // Capture the optional assignment target separately from the minified factory
+  // name: `yi=V("foreground", ...)` registers under `yi`, while a bare `V(...)`
+  // call has no alias. Confusing the two is what left `gt(yi,.7)` unresolved.
+  const registration = new RegExp(String.raw`(?:(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*)?[A-Za-z_$][\w$]*\(\s*"(${idPattern})"\s*,\s*(${spec})`, "g");
+  // Colours are also written as expressions (`he.white`,
+  // `he.white.transparent(.1)`, `he.fromHex("#0F4A85").transparent(.1)`,
+  // `gt(yi,.7)`) rather than string literals. Resolve only the expression forms
+  // the registry actually uses; an unrecognised one stays undefined and is
+  // reported by `unresolvedTokens` instead of becoming a plausible-looking
+  // approximation.
   const constants = {
     "he.white": "#ffffff",
     "he.black": "#000000",
     "he.transparent": "transparent",
   };
+  // Minified registration variables referenced by later registrations
+  // (`foreground` is `yi`, and `descriptionForeground` uses `gt(yi,.7)`).
+  const registryVars = {};
+  const alpha = (value) => Math.max(0, Math.min(1, Number(value)));
+  const rgba = (hex, opacity = 1) => {
+    const raw = hex.replace(/^#/, "");
+    const expanded = raw.length === 3 || raw.length === 4 ? [...raw].map((part) => part + part).join("") : raw;
+    const own = expanded.length === 8 ? parseInt(expanded.slice(6, 8), 16) / 255 : 1;
+    return `rgba(${parseInt(expanded.slice(0, 2), 16)}, ${parseInt(expanded.slice(2, 4), 16)}, ${parseInt(expanded.slice(4, 6), 16)}, ${Number((own * opacity).toFixed(3))})`;
+  };
+  const withAlpha = (colour, opacity) => {
+    if (colour === "transparent") return colour;
+    if (colour.startsWith("#")) return rgba(colour, opacity);
+    const match = /^rgba?\(([^)]+)\)$/.exec(colour);
+    if (!match) return undefined;
+    const parts = match[1].split(",").map((part) => parseFloat(part.trim()));
+    const own = parts.length > 3 ? parts[3] : 1;
+    return `rgba(${parts[0]}, ${parts[1]}, ${parts[2]}, ${Number((own * opacity).toFixed(3))})`;
+  };
+  const parseColorValue = (expression, kind) => {
+    const raw = expression.trim();
+    if (!raw) return undefined;
+    if (raw === "null") return null;
+    const literal = /^"([^"]*)"$/.exec(raw);
+    if (literal) return literal[1];
+    if (Object.hasOwn(constants, raw)) return constants[raw];
+    if (registryVars[raw] && Object.hasOwn(registryVars[raw], kind)) return registryVars[raw][kind];
+    let match;
+    if ((match = /^gt\(\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*,\s*([\d.]+)\s*\)$/.exec(raw))) {
+      const base = constants[match[1]] ?? registryVars[match[1]]?.[kind];
+      return base ? withAlpha(base, alpha(match[2])) : undefined;
+    }
+    if ((match = /^[A-Za-z_$][\w$]*\.fromHex\(\s*["']#?([0-9a-fA-F]{3,8})["']\s*\)(?:\.transparent\(\s*([\d.]+)\s*\))?$/.exec(raw))) {
+      return rgba(match[1], match[2] === undefined ? 1 : alpha(match[2]));
+    }
+    if ((match = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\.transparent\(\s*([\d.]+)\s*\)$/.exec(raw))) {
+      const base = constants[match[1]] ?? registryVars[match[1]]?.[kind];
+      return base ? withAlpha(base, alpha(match[2])) : undefined;
+    }
+    return undefined;
+  };
+  const splitTopLevel = (text) => {
+    const parts = [];
+    let start = 0, depth = 0, quote = null;
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index];
+      if (quote) {
+        if (char === "\\") index++;
+        else if (char === quote) quote = null;
+        continue;
+      }
+      if (char === '"' || char === "'") { quote = char; continue; }
+      if (char === "(" || char === "[" || char === "{") depth++;
+      else if (char === ")" || char === "]" || char === "}") depth--;
+      else if (char === "," && depth === 0) { parts.push(text.slice(start, index)); start = index + 1; }
+    }
+    parts.push(text.slice(start));
+    return parts;
+  };
+  /** The first balanced `{...}` at the start of `text`, ignoring quoted braces. */
+  const objectSlice = (text) => {
+    if (!text.startsWith("{")) return "";
+    let depth = 0;
+    let quote = null;
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index];
+      if (quote) {
+        if (char === "\\") index++;
+        else if (char === quote) quote = null;
+        continue;
+      }
+      if (char === '"' || char === "'") { quote = char; continue; }
+      if (char === "{") depth++;
+      else if (char === "}") {
+        depth--;
+        if (depth === 0) return text.slice(0, index + 1);
+      }
+    }
+    return text;
+  };
   const parseObject = (text) => {
+    const trimmed = objectSlice(text.trim());
+    if (!trimmed.startsWith("{")) return {};
     const found = {};
-    for (const m of text.matchAll(/(dark|light|hcDark|hcLight)\s*:\s*"(#[0-9a-fA-F]{3,8})"/g)) found[m[1]] = m[2];
-    for (const m of text.matchAll(/(dark|light|hcDark|hcLight)\s*:\s*([A-Za-z_$][\w$]*\.[\w$]+)/g)) {
-      const value = constants[m[2]];
-      if (value && !found[m[1]]) found[m[1]] = value;
+    for (const entry of splitTopLevel(trimmed.slice(1, trimmed.lastIndexOf("}")))) {
+      const at = entry.indexOf(":");
+      if (at < 0) continue;
+      const kind = entry.slice(0, at).trim();
+      if (!/^(dark|light|hcDark|hcLight)$/.test(kind)) continue;
+      const value = parseColorValue(entry.slice(at + 1), kind);
+      // Preserve an explicit `null`: it is a registered "this theme has no
+      // colour" answer, not a parser miss, and the audit report distinguishes
+      // the two.
+      if (value !== undefined) found[kind] = value;
     }
     return found;
   };
+  const kinds = ["dark", "light", "hcDark", "hcLight"];
+  const resolveExpression = (expression) => {
+    const found = {};
+    for (const kind of kinds) {
+      const value = parseColorValue(expression, kind);
+      if (value !== undefined) found[kind] = value;
+    }
+    return found;
+  };
+  // Slice the first argument of `fn("id", value, ...)` without treating a
+  // parenthesis inside `he.fromHex(...)` as the end of the call.
+  const firstArgument = (text) => {
+    let depth = 0;
+    let quote = null;
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index];
+      if (quote) {
+        if (char === "\\") index++;
+        else if (char === quote) quote = null;
+        continue;
+      }
+      if (char === '"' || char === "'") { quote = char; continue; }
+      if (char === "(" || char === "[" || char === "{") depth++;
+      else if (char === ")" || char === "]" || char === "}") {
+        if (depth === 0) return text.slice(0, index).trim();
+        depth--;
+      } else if (char === "," && depth === 0) {
+        return text.slice(0, index).trim();
+      }
+    }
+    return text.trim();
+  };
   const resolve = (raw) => {
-    if (raw.startsWith("{")) return parseObject(raw);
-    // Follow one hop: either `name={...}` or `name=<fn>("id",{...})`.
-    const escaped = raw.trim().replace(/\$/g, "\\$");
-    const hit = new RegExp(String.raw`(?:^|[,;(])\s*${escaped}\s*=\s*(\{[^{}]{0,800}\}|[A-Za-z_$][\w$]*\(\s*"[^"]+"\s*,\s*\{[^{}]{0,800}\})`).exec(source);
-    if (!hit) return {};
-    if (hit[1].startsWith("{")) return parseObject(hit[1]);
-    const nested = /\{[^{}]{0,800}\}/.exec(hit[1]);
-    return nested ? parseObject(nested[0]) : {};
+    let spec = raw.trim();
+    spec = spec.replace(/^(?:var|let|const)\s+/, "");
+    if (spec.startsWith("{")) return parseObject(spec);
+    // Follow one hop through an alias. Minified aliases are written both as
+    // `yi=V(...)` and `var yi=V(...)`; the latter was invisible to the old
+    // pattern because `var ` sits between the delimiter and the name.
+    const escaped = spec.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const hit = new RegExp(String.raw`(?:^|[,;(])\s*(?:(?:var|let|const)\s+)?${escaped}\s*=`).exec(source);
+    const expression = (hit ? source.slice(hit.index + hit[0].length) : spec).trim();
+    if (expression.startsWith("{")) return parseObject(expression);
+    const call = /^[A-Za-z_$][\w$]*\(\s*"[^"]+"\s*,\s*/.exec(expression);
+    if (call) {
+      const rest = expression.slice(call[0].length);
+      if (rest.startsWith("{")) return parseObject(rest);
+      return resolveExpression(firstArgument(rest));
+    }
+    return resolveExpression(expression);
   };
   const defaults = {};
   let match;
   while ((match = registration.exec(source))) {
-    if (defaults[match[2]]) continue;
+    const id = match[2];
+    if (defaults[id]) continue;
     const parsed = resolve(match[3]);
-    if (Object.keys(parsed).length) defaults[match[2]] = parsed;
+    if (Object.keys(parsed).length) {
+      defaults[id] = parsed;
+      if (match[1]) registryVars[match[1]] = parsed;
+    }
+  }
+  // The terminal palette is one object map registered at startup, not a set of
+  // `V("terminal.ansi…", …)` calls. Without this scan those tokens are absent
+  // even though the workbench paints them.
+  const terminal = /"(terminal\.ansi[A-Za-z]+)"\s*:\s*\{\s*index:\s*\d+\s*,\s*defaults:\s*(\{[^{}]*\})/g;
+  while ((match = terminal.exec(source))) {
+    const parsed = parseObject(match[2]);
+    if (Object.keys(parsed).length) defaults[match[1]] = parsed;
   }
   // Not every colour is registered by the workbench: extensions contribute
   // their own through `contributes.colors` (gitDecoration.* lives there, which
   // is why the file-state letters rendered in fallback colours). Those use
   // `highContrast` / `highContrastLight` key names.
-  const extensionsDir = path.join(vscodeRoot, "extensions");
-  for (const entry of fs.existsSync(extensionsDir) ? fs.readdirSync(extensionsDir) : []) {
+  const extensionsDir = !sourceOverride && vscodeRoot ? path.join(vscodeRoot, "extensions") : "";
+  for (const entry of extensionsDir && fs.existsSync(extensionsDir) ? fs.readdirSync(extensionsDir) : []) {
     const manifest = path.join(extensionsDir, entry, "package.json");
     if (!fs.existsSync(manifest)) continue;
     let pkg;
@@ -237,7 +388,7 @@ function readColorDefaults() {
       if (Object.keys(normalized).length) defaults[color.id] = normalized;
     }
   }
-  fs.writeFileSync(cacheFile, JSON.stringify({ version: 2, stamp, defaults }));
+  if (!sourceOverride) fs.writeFileSync(cacheFile, JSON.stringify({ version: 8, stamp, defaults }));
   return defaults;
 }
 
@@ -274,6 +425,23 @@ function unresolvedTokens(vars, extraCss) {
   const css = extraCss ?? fs.readFileSync(path.join(root, "media/style.css"), "utf8");
   const used = new Set([...css.matchAll(/var\((--vscode-[\w-]+)/g)].map((m) => m[1]));
   return [...used].filter((token) => !(token in vars)).sort();
+}
+
+/**
+ * Classify each unresolved token instead of printing one undifferentiated list:
+ * a theme that deliberately registers `null` (HC has no button fill) is not the
+ * same as a parser miss, and the two need different follow-up.
+ */
+function unresolvedDetails(vars, defaults, name, extraCss) {
+  const kind = themeKind(name);
+  return unresolvedTokens(vars, extraCss).map((token) => {
+    const id = token.replace(/^--vscode-/, "").replace(/-/g, ".");
+    const entry = defaults[id];
+    if (!entry) return { token, id, reason: "not-registered" };
+    if (entry[kind] === null) return { token, id, reason: "null-for-theme" };
+    if (!entry[kind]) return { token, id, reason: "absent-for-theme" };
+    return { token, id, reason: "present-but-unresolved" };
+  });
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -444,6 +612,28 @@ const scenarios = {
     if (!rect) throw new Error("pending row 4 missing");
     await page.mouseMove(rect.x, rect.y);
     await page.wait(150);
+    windowProbe(page, `(() => {
+      const row = document.querySelector(".commit:hover");
+      if (!row) return null;
+      const style = getComputedStyle(row);
+      return { rowClass: row.className, background: style.backgroundColor, outline: style.outline, outlineColor: style.outlineColor, outlineWidth: style.outlineWidth };
+    })()`);
+  },
+
+  /** The plain hovered row; HC's fill is a translucent theme overlay. */
+  hover: async (page) => {
+    await page.render(baseState);
+    await page.wait(120);
+    const rect = await page.rowRect(4);
+    if (!rect) throw new Error("row 4 missing");
+    await page.mouseMove(rect.x, rect.y);
+    await page.wait(150);
+    windowProbe(page, `(() => {
+      const row = document.querySelector(".commit:hover");
+      if (!row) return null;
+      const style = getComputedStyle(row);
+      return { rowClass: row.className, background: style.backgroundColor, outline: style.outline, outlineColor: style.outlineColor, outlineWidth: style.outlineWidth, subject: ${textStyleExpression(".commit:hover .subject")}, meta: ${textStyleExpression(".commit:hover .commit-meta")} };
+    })()`);
   },
 
   /**
@@ -457,8 +647,77 @@ const scenarios = {
     await page.wait(180);
     windowProbe(page, `(() => {
       const row = document.querySelector(".commit.selected");
-      return row ? { rowClass: row.className, meta: ${textStyleExpression(".commit.selected .commit-meta")} } : null;
+      if (!row) return null;
+      const style = getComputedStyle(row);
+      return { rowClass: row.className, background: style.backgroundColor, outline: style.outline, outlineColor: style.outlineColor, outlineWidth: style.outlineWidth, meta: ${textStyleExpression(".commit.selected .commit-meta")} };
     })()`);
+  },
+
+  /**
+   * F5 #4: selection and keyboard focus used the same 1px `focusBorder` ring,
+   * differing only by a 1px offset. The combined state must paint a visibly
+   * different ring; the probe records the geometry and colour for both states.
+   */
+  "selected-focused": async (page) => {
+    await page.render(baseState);
+    await page.wait(120);
+    await page.clickRow(3, { ctrl: true });
+    await page.wait(150);
+    // A keyboard event switches the focus-visible heuristic on before the
+    // programmatic focus, so the measured row really paints its keyboard ring.
+    await page.pressTab();
+    const matched = await page.evaluate(`(() => {
+      const row = document.querySelector(".commit.selected");
+      if (!row) return null;
+      row.focus();
+      return row.matches(":focus-visible");
+    })()`);
+    if (!matched) throw new Error("the selected row never matched :focus-visible");
+    await page.wait(100);
+    windowProbe(page, `(() => {
+      const row = document.querySelector(".commit.selected");
+      const style = getComputedStyle(row);
+      return { rowClass: row.className, focusVisible: row.matches(":focus-visible"), background: style.backgroundColor, outline: style.outline, outlineColor: style.outlineColor, outlineWidth: style.outlineWidth, outlineOffset: style.outlineOffset };
+    })()`);
+  },
+
+  /**
+   * High Contrast must keep the ordinary 1px focus ring distinguishable from
+   * the 2px keyboard-pickup ring. The probe records both computed outlines in
+   * each HC theme; the product CSS must not override either with a state fill.
+   */
+  "hc-outline": async (page) => {
+    await page.render(baseState);
+    await page.wait(120);
+    // Tab first so the programmatic focus below matches `:focus-visible`.
+    await page.pressTab();
+    const focus = await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll(".commit")].find((candidate) => !candidate.classList.contains("locked"));
+      if (!row) return null;
+      row.focus();
+      if (!row.matches(":focus-visible")) return null;
+      const style = getComputedStyle(row);
+      return { hash: row.dataset.hash, className: row.className, outline: style.outline, outlineWidth: style.outlineWidth, outlineColor: style.outlineColor, outlineOffset: style.outlineOffset, background: style.backgroundColor };
+    })()`);
+    if (!focus) throw new Error("the commit row never matched :focus-visible");
+    await page.wait(100);
+    const started = await page.evaluate(`(() => {
+      const row = document.querySelector(".commit:focus-visible");
+      if (!row) return false;
+      row.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    if (!started) throw new Error("the focused row could not start a keyboard pickup");
+    await page.wait(150);
+    const pickup = await page.evaluate(`(() => {
+      const row = document.querySelector(".commit.keyboard-pickup");
+      if (!row) return null;
+      const style = getComputedStyle(row);
+      return { hash: row.dataset.hash, className: row.className, outline: style.outline, outlineWidth: style.outlineWidth, outlineColor: style.outlineColor, outlineOffset: style.outlineOffset, background: style.backgroundColor, focused: document.activeElement === row };
+    })()`);
+    windowProbe(page, JSON.stringify({ focus, pickup }));
+    // Cancel the pickup so the next scenario starts from a clean list.
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); true`);
   },
 
   /**
@@ -475,7 +734,9 @@ const scenarios = {
     await page.wait(180);
     windowProbe(page, `(() => {
       const row = document.querySelector(".commit.selected");
-      return row ? { rowClass: row.className, selected: row.classList.contains("selected"), pending: row.classList.contains("pending"), meta: ${textStyleExpression(".commit.selected .commit-meta")} } : null;
+      if (!row) return null;
+      const style = getComputedStyle(row);
+      return { rowClass: row.className, selected: row.classList.contains("selected"), pending: row.classList.contains("pending"), background: style.backgroundColor, outline: style.outline, outlineColor: style.outlineColor, outlineWidth: style.outlineWidth, meta: ${textStyleExpression(".commit.selected .commit-meta")} };
     })()`);
   },
 
@@ -547,6 +808,98 @@ const scenarios = {
     })()`);
   },
 
+  /**
+   * K1: a short sidebar. The menu has to cap itself to the viewport and scroll
+   * internally; `End` must leave the last item on screen, not merely focused
+   * somewhere below the fold.
+   */
+  "menu-short": async (page) => {
+    await page.render(baseState);
+    await page.wait(120);
+    // Keyboard-open (Shift+F10) exercises the rebuilt-row position path too.
+    await page.evaluate(`(() => {
+      const row = document.querySelectorAll(".commit")[3];
+      row.focus();
+      row.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await page.wait(150);
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true })); true`);
+    await page.wait(150);
+    windowProbe(page, `(() => {
+      const menu = document.getElementById("menu");
+      const item = document.activeElement;
+      const menuRect = menu.getBoundingClientRect();
+      const itemRect = item.getBoundingClientRect();
+      const style = getComputedStyle(menu);
+      return {
+        innerHeight: window.innerHeight,
+        menu: { top: Math.round(menuRect.top), bottom: Math.round(menuRect.bottom), height: Math.round(menuRect.height) },
+        maxHeight: style.maxHeight,
+        overflowY: style.overflowY,
+        scrollTop: menu.scrollTop,
+        scrollHeight: menu.scrollHeight,
+        clientHeight: menu.clientHeight,
+        lastItem: item && item.textContent ? item.textContent.trim() : null,
+        item: { top: Math.round(itemRect.top), bottom: Math.round(itemRect.bottom) },
+        itemInView: itemRect.top >= 0 && itemRect.bottom <= window.innerHeight + 0.5,
+      };
+    })()`);
+  },
+
+  /**
+   * K5: a keyboard menu and a pointer menu. Both call `renderList()` before
+   * opening, so both have to anchor to (and restore focus to) the surviving row,
+   * not the detached node the event started on.
+   */
+  "menu-keyboard-focus": async (page) => {
+    await page.render(baseState);
+    await page.wait(120);
+    await page.evaluate(`(() => {
+      window.__probe = { keyboard: {}, pointer: {} };
+      const row = document.querySelectorAll(".commit")[3];
+      const r = row.getBoundingClientRect();
+      window.__probe.rowHash = row.dataset.hash;
+      window.__probe.rowRect = { left: Math.round(r.left), top: Math.round(r.top), bottom: Math.round(r.bottom) };
+      row.focus();
+      row.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await page.wait(150);
+    await page.evaluate(`(() => {
+      const menu = document.getElementById("menu");
+      const r = menu.getBoundingClientRect();
+      window.__probe.keyboard.menu = { left: Math.round(r.left), top: Math.round(r.top), bottom: Math.round(r.bottom) };
+    })()`);
+    await pressKey(page, "Escape", "Escape", 27);
+    await page.wait(150);
+    await page.evaluate(`(() => {
+      const a = document.activeElement;
+      window.__probe.keyboard.afterEscape = {
+        tag: a && a.tagName,
+        hash: a && a.dataset ? (a.dataset.hash || null) : null,
+        cls: a && a.className ? a.className.toString() : null,
+      };
+    })()`);
+    // Pointer path: the contextmenu event fires on the row that `selectContextTarget`
+    // then rebuilds, so the pointer menu has the same detached-origin hazard.
+    await page.contextMenuRow(3);
+    await page.wait(150);
+    await page.evaluate(`(() => {
+      const menu = document.getElementById("menu");
+      const r = menu.getBoundingClientRect();
+      window.__probe.pointer.menu = { left: Math.round(r.left), top: Math.round(r.top), bottom: Math.round(r.bottom) };
+    })()`);
+    await pressKey(page, "Escape", "Escape", 27);
+    await page.wait(150);
+    await page.evaluate(`(() => {
+      const a = document.activeElement;
+      window.__probe.pointer.afterEscape = {
+        tag: a && a.tagName,
+        hash: a && a.dataset ? (a.dataset.hash || null) : null,
+        cls: a && a.className ? a.className.toString() : null,
+      };
+    })()`);
+  },
+
   "menu-batch": async (page) => {
     await page.render(baseState);
     // The real pointer keeps its last position across `Page.reload`, so a
@@ -583,6 +936,108 @@ const scenarios = {
     await page.wait(200);
     await page.mouseMoveToMenuItem("danger");
     await page.wait(120);
+  },
+
+  /** F5 #5: a disabled item can hold focus and must keep an opaque surface. */
+  "menu-disabled-focus": async (page) => {
+    await page.render(baseState);
+    // Open from the keyboard: the focus-visible heuristic is keyboard-driven,
+    // and the item under test is reached by arrows in real use.
+    await page.evaluate(`(() => {
+      const row = document.querySelectorAll(".commit")[3];
+      row.focus();
+      row.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await page.wait(180);
+    const idle = await page.evaluate(`(() => {
+      const item = document.querySelector('.menu .item[aria-disabled="true"]');
+      if (!item) return null;
+      const style = getComputedStyle(item);
+      return { color: style.color, background: style.backgroundColor, opacity: style.opacity };
+    })()`);
+    const focused = await page.evaluate(`(() => {
+      const item = document.querySelector('.menu .item[aria-disabled="true"]');
+      if (!item) return null;
+      item.focus();
+      return item.matches(":focus-visible");
+    })()`);
+    if (!focused) throw new Error("a disabled menu item never took focus");
+    await page.wait(120);
+    windowProbe(page, `(() => {
+      const item = document.querySelector('.menu .item[aria-disabled="true"]');
+      const style = getComputedStyle(item);
+      return {
+        label: item.getAttribute("aria-label"),
+        ariaDisabled: item.getAttribute("aria-disabled"),
+        description: item.getAttribute("aria-description"),
+        focusVisible: item.matches(":focus-visible"),
+        color: style.color,
+        background: style.backgroundColor,
+        opacity: style.opacity,
+        idle: ${JSON.stringify(idle)},
+      };
+    })()`);
+  },
+
+  /** F5 #2: the danger button's hover state must stay readable. */
+  "danger-hover": async (page) => {
+    await page.render({
+      ...baseState,
+      rebaseInProgress: true,
+      conflictCount: LONG_CONFLICT_FILES.length,
+      conflictFiles: LONG_CONFLICT_FILES,
+      totalSteps: 8,
+      completedSteps: 3,
+      pausedReason: "conflict",
+      stoppedAt: commits[4].hash,
+    });
+    await page.wait(150);
+    const rect = await page.evaluate(`(() => {
+      const button = [...document.querySelectorAll("#banner .btn")].find((el) => el.textContent.trim() === "Skip（丢弃 patch）");
+      if (!button) return null;
+      const r = button.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (!rect) throw new Error("danger button missing");
+    await page.mouseMove(rect.x, rect.y);
+    await page.wait(150);
+    windowProbe(page, `(() => {
+      const button = [...document.querySelectorAll("#banner .btn")].find((el) => el.textContent.trim() === "Skip（丢弃 patch）");
+      const style = getComputedStyle(button);
+      return { hovered: button.matches(":hover"), color: style.color, background: style.backgroundColor, boxShadow: style.boxShadow };
+    })()`);
+  },
+
+  /** F5 #6: the inline toast is 12px body copy, not an icon glyph. */
+  "inline-toast": async (page) => {
+    await page.render(baseState);
+    await page.wait(120);
+    await page.post({ type: "inlineToast", message: "已复制 commit hash", duration: 5000 });
+    await page.wait(120);
+    windowProbe(page, `(() => {
+      const toast = document.getElementById("inline-toast");
+      const style = getComputedStyle(toast);
+      return { text: toast.textContent, color: style.color, background: style.backgroundColor, visible: !toast.classList.contains("hidden") };
+    })()`);
+  },
+
+  /** F5 #9: the collapsed run summary must fit a narrow sidebar in Chinese. */
+  "locked-summary": async (page) => {
+    await page.render({ ...baseState, collapseLockedRuns: true });
+    await page.wait(150);
+    windowProbe(page, `(() => {
+      const summary = document.querySelector("details.locked-run > summary");
+      if (!summary) return null;
+      const style = getComputedStyle(summary);
+      return {
+        text: summary.textContent,
+        aria: summary.getAttribute("aria-label"),
+        clientWidth: summary.clientWidth,
+        scrollWidth: summary.scrollWidth,
+        overflows: summary.scrollWidth > summary.clientWidth + 1,
+        whiteSpace: style.whiteSpace,
+      };
+    })()`);
   },
 
   "menu-real": async (page) => {
@@ -1329,12 +1784,18 @@ function textStyleExpression(selector) {
     const channel = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
     const lum = (c) => 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
     const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+    // Composite every painted ancestor layer, outermost first. Returning the
+    // first translucent layer would treat a 10% HC fill as if it were opaque
+    // and report white-on-white where the browser paints white-on-black.
     const background = (node) => {
+      const layers = [];
       for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
         const bg = parse(getComputedStyle(current).backgroundColor);
-        if (bg && bg.a > 0) return bg;
+        if (bg && bg.a > 0) layers.push(bg);
       }
-      return { r: 255, g: 255, b: 255, a: 1 };
+      let surface = { r: 255, g: 255, b: 255, a: 1 };
+      for (let index = layers.length - 1; index >= 0; index--) surface = blend(layers[index], surface);
+      return surface;
     };
     const opacity = (node) => {
       let alpha = 1;
@@ -1519,32 +1980,34 @@ scenarios["error-keyboard"] = async (page) => {
   await page.evaluate(`window.__probe = {};
     window.__probeBanner = () => {
       const banner = document.getElementById("banner");
-      const style = getComputedStyle(banner);
+      const body = banner.querySelector(".banner-body");
+      const style = getComputedStyle(body || banner);
       return {
-        tabIndex: banner.tabIndex,
-        hasTabIndexAttribute: banner.hasAttribute("tabindex"),
-        scrollHeight: banner.scrollHeight,
-        clientHeight: banner.clientHeight,
-        scrollTop: banner.scrollTop,
-        maxHeight: style.maxHeight,
-        overflowY: style.overflowY,
-        focusVisible: banner.matches(":focus-visible"),
+        tabIndex: body ? body.tabIndex : banner.tabIndex,
+        hasTabIndexAttribute: body ? body.hasAttribute("tabindex") : banner.hasAttribute("tabindex"),
+        scrollHeight: body ? body.scrollHeight : banner.scrollHeight,
+        clientHeight: body ? body.clientHeight : banner.clientHeight,
+        scrollTop: body ? body.scrollTop : banner.scrollTop,
+        maxHeight: getComputedStyle(banner).maxHeight,
+        overflowY: getComputedStyle(banner).overflowY,
+        bodyOverflowY: body ? getComputedStyle(body).overflowY : null,
+        focusVisible: (body || banner).matches(":focus-visible"),
         outlineStyle: style.outlineStyle,
         outlineWidth: style.outlineWidth,
         outlineColor: style.outlineColor,
-        active: document.activeElement ? (document.activeElement.id || document.activeElement.tagName) : null,
+        active: document.activeElement ? (document.activeElement.id || document.activeElement.className || document.activeElement.tagName) : null,
         documentScrollTop: document.scrollingElement.scrollTop,
       };
     };
     window.__probe.long = window.__probeBanner();
     true`);
-  await page.evaluate(`document.getElementById("banner").focus(); true`);
+  await page.evaluate(`document.querySelector("#banner .banner-body").focus(); true`);
   await page.wait(80);
   await page.evaluate(`window.__probe.long.afterFocus = window.__probeBanner(); true`);
   await pressKey(page, "PageDown", "PageDown", 34);
   await page.wait(250);
   await page.evaluate(`window.__probe.long.afterPageDown = window.__probeBanner(); true`);
-  // A short error fits: the banner must not become a tab stop.
+  // A short error fits: the banner body must not become a tab stop.
   await page.render({ ...baseState, error: "fatal: a short failure" });
   await page.wait(200);
   await page.evaluate(`window.__probe.short = window.__probeBanner(); true`);
@@ -1591,7 +2054,8 @@ scenarios["banner-focus"] = async (page) => {
   ];
   const measure = `(() => {
     const banner = document.getElementById("banner");
-    const style = getComputedStyle(banner);
+    const body = banner.querySelector(".banner-body");
+    const style = getComputedStyle(body || banner);
     const parse = (value) => {
       const m = value.match(/rgba?\\(([^)]+)\\)/);
       if (!m) return null;
@@ -1602,19 +2066,20 @@ scenarios["banner-focus"] = async (page) => {
     const luminance = (c) => 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
     const ratio = (a, b) => { const l1 = luminance(a), l2 = luminance(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
     const outline = parse(style.outlineColor);
-    const fill = parse(style.backgroundColor);
+    const fill = parse(getComputedStyle(banner).backgroundColor);
     return {
       className: banner.className,
-      tabIndex: banner.tabIndex,
-      scrollable: banner.scrollHeight > banner.clientHeight,
-      maxHeight: style.maxHeight,
-      overflowY: style.overflowY,
-      focusVisible: banner.matches(":focus-visible"),
+      tabIndex: body ? body.tabIndex : banner.tabIndex,
+      scrollable: body ? body.scrollHeight > body.clientHeight : banner.scrollHeight > banner.clientHeight,
+      maxHeight: getComputedStyle(banner).maxHeight,
+      overflowY: getComputedStyle(banner).overflowY,
+      bodyOverflowY: body ? getComputedStyle(body).overflowY : null,
+      focusVisible: (body || banner).matches(":focus-visible"),
       outlineStyle: style.outlineStyle,
       outlineWidth: style.outlineWidth,
       outlineOffset: style.outlineOffset,
       outlineColor: style.outlineColor,
-      background: style.backgroundColor,
+      background: getComputedStyle(banner).backgroundColor,
       contrast: outline && fill ? Number(ratio(outline, fill).toFixed(2)) : null,
     };
   })()`;
@@ -1624,15 +2089,46 @@ scenarios["banner-focus"] = async (page) => {
     await page.wait(220);
     await page.pressTab();
     const focused = await page.evaluate(`(() => {
-      const banner = document.getElementById("banner");
-      banner.focus();
-      return document.activeElement === banner && banner.matches(":focus-visible");
+      const body = document.querySelector("#banner .banner-body");
+      body.focus();
+      return document.activeElement === body && body.matches(":focus-visible");
     })()`);
-    if (!focused) throw new Error(`the ${variant} banner never took keyboard focus`);
+    if (!focused) throw new Error(`the ${variant} banner body never took keyboard focus`);
     await page.wait(80);
     const measured = await page.evaluate(measure);
     await page.evaluate(`window.__probe.variants.push(${JSON.stringify({ variant, ...measured })}); true`);
   }
+};
+
+/** F5 #8: Chrome's AX tree must expose the disabled reason, not just the DOM. */
+scenarios["banner-aria"] = async (page) => {
+  await page.render({
+    ...baseState,
+    rebaseInProgress: true,
+    pausedReason: "edit",
+    stoppedAt: commits[3].hash,
+    totalSteps: 8,
+    completedSteps: 3,
+    hasStaged: false,
+    stagedCount: 0,
+    unstagedCount: 0,
+    changes: [],
+  });
+  await page.wait(200);
+  const amend = await axSnapshot(page, '[data-action="amend-commit"]');
+  const newCommit = await axSnapshot(page, '[data-action="new-commit"]');
+  // Tab must actually land on both buttons. Continue is the next tab stop in
+  // document order, so two Shift+Tabs from it visit new-commit then amend.
+  await page.evaluate(`(() => {
+    const next = [...document.querySelectorAll("#banner .btn")].find((el) => el.dataset.action === "continue-rebase");
+    next.focus();
+  })()`);
+  const tabOrder = [];
+  for (let i = 0; i < 2; i++) {
+    await pressKey(page, "Tab", "Tab", 9, 8);
+    tabOrder.push(await page.evaluate(`document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.action : null`));
+  }
+  await page.evaluate(`window.__probe = ${JSON.stringify({ amend, newCommit, tabOrder })}; true`);
 };
 
 /** A collapsed run of the three locked commits at the top of `baseState`. */
@@ -2134,14 +2630,18 @@ const AUDIT_PROBE = `(() => {
   const channel = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
   const lum = (c) => 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
   const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+  // Composite every painted ancestor layer, outermost first. Returning the
+  // first translucent layer would treat a 10% HC fill as if it were opaque and
+  // report white-on-white where the browser paints white-on-black.
   const background = (el) => {
-    let node = el;
-    while (node && node.nodeType === 1) {
+    const layers = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
       const bg = parse(getComputedStyle(node).backgroundColor);
-      if (bg && bg.a > 0) return bg;
-      node = node.parentElement;
+      if (bg && bg.a > 0) layers.push(bg);
     }
-    return { r: 255, g: 255, b: 255, a: 1 };
+    let surface = { r: 255, g: 255, b: 255, a: 1 };
+    for (let index = layers.length - 1; index >= 0; index--) surface = blend(layers[index], surface);
+    return surface;
   };
   // Group opacity is applied after the subtree is painted, so a text node inside
   // an element with opacity 0.62 is composited at 62% over the surface behind
@@ -2162,18 +2662,24 @@ const AUDIT_PROBE = `(() => {
     return el.tagName.toLowerCase() + (cls ? "." + cls : "");
   };
   const found = [];
+  let hidden = 0;
   for (const el of document.querySelectorAll("body *")) {
     if (el.closest(".hidden, .sr-only")) continue;
     const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join(" ").trim();
     if (!own) continue;
     const style = getComputedStyle(el);
-    if (style.visibility === "hidden" || style.display === "none" || parseFloat(style.opacity) === 0) continue;
+    if (style.visibility === "hidden" || style.display === "none") continue;
+    // A collapsed file-action group sets opacity:0 on an ancestor; its text
+    // nodes are still "visible" to querySelectorAll but paint nothing. Counting
+    // them as failures drowned the real defects (610 of 621 HC effective
+    // failures). Report them as a separate hidden bucket instead.
+    const opacity = cumulativeOpacity(el);
+    if (opacity === 0) { hidden++; continue; }
     const rect = el.getBoundingClientRect();
     if (!rect.width || !rect.height) continue;
     const fg = parse(style.color);
     if (!fg) continue;
     const bg = background(el);
-    const opacity = cumulativeOpacity(el);
     const effectiveFg = blend({ ...fg, a: fg.a * opacity }, bg);
     // A scroll container is asked to clip by the stylesheet; only unrequested
     // overflow is a layout defect, matching the ellipsis exemption below. This
@@ -2216,7 +2722,7 @@ const AUDIT_PROBE = `(() => {
       })(),
     });
   }
-  return found;
+  return { elements: found, hidden };
 })()`;
 
 /**
@@ -2369,6 +2875,7 @@ const LAYOUT_PROBE = `(() => {
   const banner = document.getElementById("banner");
   const list = document.getElementById("list");
   const visible = banner && !banner.classList.contains("hidden");
+  const body = visible ? banner.querySelector(".banner-body") : null;
   const actions = visible ? [...banner.querySelectorAll(".banner-actions .btn, .edit-actions .btn")] : [];
   const contains = (outer, box) => !!box && box.top >= outer.top - 0.5 && box.bottom <= outer.bottom + 0.5 && box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5;
   const actionState = () => {
@@ -2400,11 +2907,11 @@ const LAYOUT_PROBE = `(() => {
   };
   let atTop = null, atBottom = null;
   if (visible) {
-    banner.scrollTop = 0;
+    if (body) body.scrollTop = 0;
     atTop = actionState();
-    banner.scrollTop = banner.scrollHeight;
+    if (body) body.scrollTop = body.scrollHeight;
     atBottom = actionState();
-    banner.scrollTop = 0;
+    if (body) body.scrollTop = 0;
   }
   return {
     viewport,
@@ -2415,6 +2922,17 @@ const LAYOUT_PROBE = `(() => {
       scrollTopMax: banner.scrollHeight - banner.clientHeight,
       maxHeight: getComputedStyle(banner).maxHeight,
       overflowY: getComputedStyle(banner).overflowY,
+      // The action bar is outside the scroll area; the diagnostic text scrolls
+      // in the banner body, so that is the box whose overflow matters.
+      body: body ? {
+        rect: rect(body),
+        scrollHeight: body.scrollHeight,
+        clientHeight: body.clientHeight,
+        scrollTopMax: body.scrollHeight - body.clientHeight,
+        overflowY: getComputedStyle(body).overflowY,
+        tabIndex: body.tabIndex,
+      } : null,
+      footerBackground: banner.querySelector(".banner-footer") ? getComputedStyle(banner.querySelector(".banner-footer")).backgroundColor : null,
       // The list must keep a usable slice of the viewport even with a long error.
       listTop: list ? rect(list).top : null,
       listVisibleHeight: list ? Math.max(0, Math.min(rect(list).bottom, viewport.height) - Math.max(rect(list).top, 0)) : null,
@@ -2676,18 +3194,29 @@ const HOST_STUB = `<script>
   });
 </script>`;
 
-function buildDocument(markup, theme) {
+function bodyThemeClass(themeName) {
+  const kind = themeKind(themeName);
+  // VS Code adds the active theme class to the webview document. High Contrast
+  // does not add `vscode-dark` / `vscode-light`; HC Light additionally carries
+  // `vscode-high-contrast` alongside its own `vscode-high-contrast-light`.
+  if (kind === "hcDark") return "vscode-high-contrast";
+  if (kind === "hcLight") return "vscode-high-contrast vscode-high-contrast-light";
+  return kind === "dark" ? "vscode-dark" : "vscode-light";
+}
+
+function buildDocument(markup, theme, themeName) {
   const variables = Object.entries(theme).map(([k, v]) => `${k}: ${v};`).join("\n");
+  const bodyClass = ` class="${bodyThemeClass(themeName)}"`;
   if (surface === "compose") {
     // The panel ships its styles and controller inline; the variables have to be
     // declared before them so `var(--vscode-*)` resolves during first paint.
     return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <style>:root{${variables}}</style>
-<style>${markup.style}</style>${HOST_STUB}</head><body>${markup.body}</body></html>`;
+<style>${markup.style}</style>${HOST_STUB}</head><body${bodyClass}>${markup.body}</body></html>`;
   }
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <style>:root{${variables}} html,body{height:100%}</style>
-<link rel="stylesheet" href="/style.css"></head><body>
+<link rel="stylesheet" href="/style.css"></head><body${bodyClass}>
 ${HOST_STUB}
 ${markup.body}
 <script src="/main.js"></script>
@@ -2722,7 +3251,7 @@ async function renderTheme(themeName, chromePort, profile, defaults) {
     "/style.css": [fs.readFileSync(path.join(root, "media/style.css")), "text/css"],
     "/main.js": [fs.readFileSync(path.join(root, "media/main.js")), "text/javascript"],
   };
-  const { server, port } = await startServer(buildDocument(markup, theme), assets);
+  const { server, port } = await startServer(buildDocument(markup, theme, themeName), assets);
   const { child, webSocketDebuggerUrl } = await launchChrome(chromePort, profile, `http://127.0.0.1:${port}/`);
 
   try {
@@ -2765,7 +3294,10 @@ async function renderTheme(themeName, chromePort, profile, defaults) {
       // banner fades in over 150ms; sampling mid-fade folds a transient opacity
       // into effectiveContrast and reports a colour the user never sees.
       await cdp.evaluate(`Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => {}))).then(() => true)`).catch(() => {});
-      if (args.includes("--audit")) auditResults.push({ theme: themeName, scenario: name, elements: await cdp.evaluate(AUDIT_PROBE), interaction: await cdp.evaluate(INTERACTION_PROBE), layout: await cdp.evaluate(LAYOUT_PROBE) });
+      if (args.includes("--audit")) {
+        const audit = await cdp.evaluate(AUDIT_PROBE);
+        auditResults.push({ theme: themeName, scenario: name, elements: audit.elements, hidden: audit.hidden, interaction: await cdp.evaluate(INTERACTION_PROBE), layout: await cdp.evaluate(LAYOUT_PROBE) });
+      }
       if (args.includes("--probe")) {
         const probe = await cdp.evaluate("window.__probe ?? null").catch(() => null);
         if (probe) {
@@ -2815,8 +3347,16 @@ async function renderTheme(themeName, chromePort, profile, defaults) {
 }
 
 const main = async () => {
+  if (!vscodeRoot) throw new Error("VS Code not found; set VSCODE_APP_PATH to its `resources/app` directory");
   fs.mkdirSync(outDir, { recursive: true });
   const defaults = readColorDefaults();
+  if (args.includes("--tokens")) {
+    for (const themeName of themes) {
+      const vars = themeVariables(themeName, defaults);
+      console.log(JSON.stringify({ theme: themeName, unresolved: unresolvedDetails(vars, defaults, themeName) }, null, 2));
+    }
+    return;
+  }
   for (const [index, themeName] of themes.entries()) {
     console.log(`${themeName}:`);
     // A fixed base port collides when two renders run at once (before/after
@@ -2838,13 +3378,27 @@ const main = async () => {
     const effectiveBelow = all.filter((el) => el.effectiveContrast < threshold(el));
     const clipped = all.filter((el) => el.clipped);
     const overflowing = all.filter((el) => el.overflowsViewport);
-    console.log(`\nAudit: ${all.length} text nodes · ${below.length} below AA raw · ${effectiveBelow.length} below AA effective (ancestor opacity) · ${clipped.length} clipped · ${overflowing.length} overflowing the panel`);
+    const hidden = auditResults.reduce((total, shot) => total + (shot.hidden || 0), 0);
+    console.log(`\nAudit: ${all.length} visible text nodes · ${below.length} below AA raw · ${effectiveBelow.length} below AA effective (ancestor opacity) · ${clipped.length} clipped · ${overflowing.length} overflowing the panel · ${hidden} hidden (opacity:0) skipped`);
+    for (const themeName of [...new Set(auditResults.map((shot) => shot.theme))]) {
+      const shots = auditResults.filter((shot) => shot.theme === themeName);
+      const texts = shots.flatMap((shot) => shot.elements);
+      const rawBelow = texts.filter((el) => el.contrast < threshold(el)).length;
+      const effective = texts.filter((el) => el.effectiveContrast < threshold(el)).length;
+      const themeHidden = shots.reduce((total, shot) => total + (shot.hidden || 0), 0);
+      console.log(`${themeName}: ${texts.length} visible · ${rawBelow} below AA raw · ${effective} below AA effective · ${themeHidden} hidden opacity:0 skipped`);
+    }
     console.log("Contrast verdicts must read effectiveContrast: contrast ignores ancestor opacity (C5).");
   }
   console.log(`\nWrote screenshots to ${outDir}`);
 };
 
-main().catch((error) => {
-  console.error(error.stack || error.message);
-  process.exit(1);
-});
+export { readColorDefaults, themeVariables, unresolvedDetails, unresolvedTokens };
+
+const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (invokedDirectly) {
+  main().catch((error) => {
+    console.error(error.stack || error.message);
+    process.exit(1);
+  });
+}

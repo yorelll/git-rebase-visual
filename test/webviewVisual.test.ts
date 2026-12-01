@@ -12,6 +12,7 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 
@@ -26,6 +27,7 @@ interface ThemeTokens {
   activeSelectionBackground: string;
   activeSelectionForeground: string;
   secondaryBackground: string;
+  secondaryHoverBackground: string;
   secondaryForeground: string;
   focusBorder: string;
   editorInfoForeground: string;
@@ -33,6 +35,11 @@ interface ThemeTokens {
   errorBackground: string;
   infoBackground: string;
   warningBackground: string;
+  listErrorForeground: string;
+  menuBackground: string;
+  menuSelectionBackground: string;
+  menuSelectionForeground: string;
+  sideBarBackground: string;
 }
 
 const themes: Record<"dark" | "light", ThemeTokens> = {
@@ -43,6 +50,7 @@ const themes: Record<"dark" | "light", ThemeTokens> = {
     activeSelectionBackground: "#04395E",
     activeSelectionForeground: "#FFFFFF",
     secondaryBackground: "#313131",
+    secondaryHoverBackground: "#3C3C3C",
     secondaryForeground: "#CCCCCC",
     focusBorder: "#0078D4",
     editorInfoForeground: "#3794FF",
@@ -52,6 +60,12 @@ const themes: Record<"dark" | "light", ThemeTokens> = {
     errorBackground: "#5A1D1D",
     infoBackground: "#063B49",
     warningBackground: "#352A05",
+    // Registry defaults; Dark Modern does not override the list-error pair.
+    listErrorForeground: "#F88070",
+    menuBackground: "#1F1F1F",
+    menuSelectionBackground: "#0078d4",
+    menuSelectionForeground: "#FFFFFF",
+    sideBarBackground: "#181818",
   },
   light: {
     foreground: "#3B3B3B",
@@ -62,6 +76,7 @@ const themes: Record<"dark" | "light", ThemeTokens> = {
     activeSelectionBackground: "#E8E8E8",
     activeSelectionForeground: "#000000",
     secondaryBackground: "#E5E5E5",
+    secondaryHoverBackground: "#CCCCCC",
     secondaryForeground: "#3B3B3B",
     focusBorder: "#005FB8",
     editorInfoForeground: "#1A85FF",
@@ -69,6 +84,11 @@ const themes: Record<"dark" | "light", ThemeTokens> = {
     errorBackground: "#F2DEDE",
     infoBackground: "#D6ECF2",
     warningBackground: "#F6F5D2",
+    listErrorForeground: "#B01011",
+    menuBackground: "#FFFFFF",
+    menuSelectionBackground: "#005FB8",
+    menuSelectionForeground: "#FFFFFF",
+    sideBarBackground: "#F8F8F8",
   },
 };
 
@@ -104,6 +124,7 @@ function tokenColor(value: string, theme: ThemeTokens): string {
     "list-activeSelectionBackground": "activeSelectionBackground",
     "list-activeSelectionForeground": "activeSelectionForeground",
     "button-secondaryBackground": "secondaryBackground",
+    "button-secondaryHoverBackground": "secondaryHoverBackground",
     "button-secondaryForeground": "secondaryForeground",
     focusBorder: "focusBorder",
     "editorInfo-foreground": "editorInfoForeground",
@@ -111,6 +132,12 @@ function tokenColor(value: string, theme: ThemeTokens): string {
     "inputValidation-errorBackground": "errorBackground",
     "inputValidation-infoBackground": "infoBackground",
     "inputValidation-warningBackground": "warningBackground",
+    "list-errorForeground": "listErrorForeground",
+    "menu-background": "menuBackground",
+    "menu-selectionBackground": "menuSelectionBackground",
+    "menu-selectionForeground": "menuSelectionForeground",
+    "sideBar-background": "sideBarBackground",
+    "list-inactiveSelectionForeground": "foreground",
   };
   const key = aliases[token];
   if (key) return theme[key];
@@ -219,7 +246,9 @@ function outlineColor(selector: string, theme: ThemeTokens): string | undefined 
   const explicit = declaration(selector, "outline-color");
   if (explicit) return tokenColor(explicit, theme);
   const shorthand = declaration(selector, "outline");
-  const colour = shorthand && /(?:^|\s)(var\([^)]*\)|#[0-9a-fA-F]{3,8})\s*$/.exec(shorthand);
+  // Allow one level of nested `var()` in a fallback: several declarations name
+  // a paired token and fall back to `var(--vscode-foreground)`.
+  const colour = shorthand && /(?:^|\s)(var\((?:[^()]|\([^()]*\))*\)|#[0-9a-fA-F]{3,8})\s*$/.exec(shorthand);
   return colour ? tokenColor(colour[1], theme) : undefined;
 }
 
@@ -355,4 +384,276 @@ test("compose error copy meets AA while red stays on the border", () => {
   } finally {
     document.window.close();
   }
+});
+
+// --------------------------------------------------- danger copy (F5: #2)
+test("danger copy meets AA on the button fills, hover fill and menus", () => {
+  const danger = declaration(".danger-btn", "color");
+  const dangerHoverBackground = declaration(".danger-btn:hover:not(:disabled)", "background");
+  const menuDanger = declaration(".menu .item.danger", "color");
+  const menuDangerHover = declaration(".menu .item.danger:hover", "color");
+  assert.ok(danger, "the danger button declares its colour");
+  assert.match(danger, /--vscode-list-errorForeground/, "body-size danger text uses the list-error token, not the editor red");
+  assert.match(menuDanger ?? "", /--vscode-list-errorForeground/, "menu danger text uses the list-error token");
+  // The lighter secondary hover fill cannot carry list-errorForeground to 4.5
+  // (dark #F88070 on #3C3C3C 4.37; light #B01011 on #CCCCCC 4.47), so danger
+  // buttons keep the resting fill and signal hover with a ring instead.
+  assert.equal(dangerHoverBackground, "var(--vscode-button-secondaryBackground)", "the danger hover keeps the readable resting fill");
+  assert.match(menuDangerHover ?? "", /--vscode-menu-selectionForeground/, "the selected danger row still uses the menu selection foreground");
+
+  for (const [name, theme] of Object.entries(themes)) {
+    const foreground = tokenColor(danger, theme);
+    const resting = ratio(foreground, theme.secondaryBackground);
+    assert.ok(resting >= 4.5, `${name}: resting danger copy ${resting.toFixed(2)} >= 4.5`);
+    // The hover rule deliberately keeps the resting fill, so the same pair is
+    // the effective hover contrast; the hover cue is the inset red ring.
+    const hoverBackground = tokenColor(dangerHoverBackground!, theme);
+    assert.equal(hoverBackground, theme.secondaryBackground, `${name}: the hover fill is the resting fill`);
+    const menuContrast = ratio(tokenColor(menuDanger!, theme), theme.menuBackground);
+    assert.ok(menuContrast >= 4.5, `${name}: menu danger copy ${menuContrast.toFixed(2)} >= 4.5`);
+    const selectionContrast = ratio(theme.menuSelectionForeground, theme.menuSelectionBackground);
+    assert.ok(selectionContrast >= 4.5, `${name}: selected danger row ${selectionContrast.toFixed(2)} >= 4.5`);
+  }
+});
+
+// -------------------------------------------------- disabled menu row (F5: #5)
+test("a disabled menu row keeps an opaque selected surface and readable text", () => {
+  assert.equal(declaration(".menu .item.disabled", "opacity"), undefined, "the container is not dimmed as a whole");
+  const idle = declaration(".menu .item.disabled", "color");
+  assert.match(idle ?? "", /--vscode-disabledForeground/, "only the text/icon colour carries the disabled cue");
+  const focusedColor = declaration(".menu .item.disabled:focus-visible", "color");
+  const focusedBackground = declaration(".menu .item.disabled:focus-visible", "background");
+  assert.match(focusedColor ?? "", /--vscode-menu-selectionForeground/, "focused disabled text keeps the selection foreground");
+  assert.match(focusedBackground ?? "", /--vscode-menu-selectionBackground/, "the focused disabled row keeps the opaque selection fill");
+  for (const [name, theme] of Object.entries(themes)) {
+    const contrast = ratio(theme.menuSelectionForeground, theme.menuSelectionBackground);
+    assert.ok(contrast >= 4.5, `${name}: focused disabled row ${contrast.toFixed(2)} >= 4.5`);
+  }
+});
+
+// ------------------------------------------------------ inline toast (F5: #6)
+test("inline toast body text uses the paired foreground", () => {
+  const colour = declaration(".inline-toast", "color");
+  assert.equal(colour, "var(--vscode-foreground)", "the icon token is not a body-text colour");
+  for (const [name, theme] of Object.entries(themes)) {
+    const contrast = ratio(theme.foreground, theme.infoBackground);
+    assert.ok(contrast >= 4.5, `${name}: inline toast ${contrast.toFixed(2)} >= 4.5`);
+  }
+});
+
+// -------------------------------------------- aria-disabled button (P2)
+interface DisabledTheme {
+  primaryFill: string;
+  secondaryFill: string;
+  tokens: Record<string, string>;
+}
+
+// The fill is the surface the button actually paints: HC Black registers a
+// null button fill, so both variants fall through to the black banner.
+const disabledThemes: Record<string, DisabledTheme> = {
+  dark_modern: {
+    primaryFill: "#0078D4",
+    secondaryFill: "#313131",
+    tokens: {
+      "button-foreground": "#FFFFFF",
+      "button-secondaryForeground": "#CCCCCC",
+      foreground: "#CCCCCC",
+    },
+  },
+  light_modern: {
+    primaryFill: "#005FB8",
+    secondaryFill: "#E5E5E5",
+    tokens: {
+      "button-foreground": "#FFFFFF",
+      "button-secondaryForeground": "#3B3B3B",
+      foreground: "#3B3B3B",
+    },
+  },
+  hc_black: {
+    primaryFill: "#000000",
+    secondaryFill: "#000000",
+    tokens: {
+      "button-foreground": "#FFFFFF",
+      "button-secondaryForeground": "#FFFFFF",
+      foreground: "#FFFFFF",
+    },
+  },
+  hc_light: {
+    primaryFill: "#0F4A85",
+    secondaryFill: "#FFFFFF",
+    tokens: {
+      "button-foreground": "#FFFFFF",
+      "button-secondaryForeground": "#292929",
+      foreground: "#292929",
+    },
+  },
+};
+
+function plainToken(value: string, theme: Record<string, string>): string {
+  const match = /^var\((--vscode-[\w-]+)(?:,\s*(.+))?\)$/.exec(value.trim());
+  if (!match) return value.trim();
+  const token = match[1].replace(/^--vscode-/, "");
+  if (Object.prototype.hasOwnProperty.call(theme, token)) return theme[token];
+  return match[2] ? plainToken(match[2], theme) : value.trim();
+}
+
+test("disabled aria buttons paint AA ink on the real fills in four themes", () => {
+  const base = '.btn[aria-disabled="true"]';
+  assert.equal(declaration(base, "opacity"), undefined, "the button is not dimmed as a whole");
+  assert.equal(declaration(base, "cursor"), "not-allowed", "the pointer cursor matches the inert state");
+
+  const primary = declaration('.btn.primary[aria-disabled="true"]', "color");
+  const secondary = declaration('.btn:not(.primary)[aria-disabled="true"]', "color");
+  assert.match(primary ?? "", /--vscode-button-foreground/, "primary uses the ink paired with its fill");
+  assert.match(secondary ?? "", /--vscode-button-secondaryForeground/, "secondary uses the paired foreground");
+
+  for (const [name, theme] of Object.entries(disabledThemes)) {
+    const primaryInk = plainToken(primary!, theme.tokens);
+    const secondaryInk = plainToken(secondary!, theme.tokens);
+    const primaryContrast = ratio(primaryInk, theme.primaryFill);
+    const secondaryContrast = ratio(secondaryInk, theme.secondaryFill);
+    assert.ok(primaryContrast >= 4.5, `${name}: primary disabled ink ${primaryContrast.toFixed(2)} >= 4.5`);
+    assert.ok(secondaryContrast >= 4.5, `${name}: secondary disabled ink ${secondaryContrast.toFixed(2)} >= 4.5`);
+  }
+});
+
+// ------------------------------------------------ selected vs focus (F5: #4)
+test("a selected focused row gets a 2px ring distinct from the selection outline", () => {
+  const ring = declaration(".commit.selected:focus-visible", "outline");
+  assert.ok(ring, "the selected focused row declares its own ring");
+  assert.match(ring, /^2px solid var\(/, "the ring is visibly thicker than the 1px selection outline");
+  assert.equal(declaration(".commit.selected:focus-visible", "outline-offset"), "-2px", "the thicker ring stays inside the row");
+  assert.ok(outlineColor(".commit.selected:focus-visible", themes.dark), "the ring colour resolves");
+  for (const [name, theme] of Object.entries(themes)) {
+    const focusedContrast = ratio(outlineColor(".commit.selected:focus-visible", theme)!, theme.inactiveSelectionBackground);
+    assert.ok(focusedContrast >= 3, `${name}: selected+focus ring ${focusedContrast.toFixed(2)} >= 3`);
+    const baseContrast = ratio(theme.focusBorder, theme.sideBarBackground);
+    assert.ok(baseContrast >= 3, `${name}: unselected focus ring ${baseContrast.toFixed(2)} >= 3`);
+  }
+});
+
+// -------------------------------------- HC keyboard pickup vs focus (G5)
+const hcOutlineThemes = {
+  hc_black: {
+    bodyClasses: ["body.vscode-high-contrast"],
+    focusBorder: "#F38518",
+    pickupBackground: "#1A1A1A",
+  },
+  hc_light: {
+    bodyClasses: ["body.vscode-high-contrast", "body.vscode-high-contrast-light"],
+    focusBorder: "#006BBD",
+    pickupBackground: "#E7EDF3",
+  },
+};
+
+/**
+ * The HC override that caused the regression was scoped to
+ * `body.vscode-high-contrast[-light] .commit:focus-visible`, so reading only
+ * the base `.commit:focus-visible` declaration would pass the broken build.
+ * Pick up the body-scoped rule that wins by specificity in that theme.
+ */
+function themedOutline(selector: string, bodyClasses: string[]): string | undefined {
+  let base: string | undefined;
+  let themed: string | undefined;
+  for (const rule of rules) {
+    for (const part of rule.selectorText.split(",").map((candidate) => candidate.trim())) {
+      if (part === selector) base = rule.style.getPropertyValue("outline").trim() || base;
+      else if (bodyClasses.some((body) => part === `${body} ${selector}`)) {
+        themed = rule.style.getPropertyValue("outline").trim() || themed;
+      }
+    }
+  }
+  return themed ?? base;
+}
+
+function outlineWidth(selector: string, bodyClasses: string[] = []): number {
+  const value = themedOutline(selector, bodyClasses);
+  assert.ok(value, `${selector} declares an outline`);
+  const match = /^(\d+(?:\.\d+)?)px solid var\(--vscode-focusBorder/.exec(value!);
+  assert.ok(match, `${selector} paints the 1px focus token without a body-scoped override`);
+  return Number(match[1]);
+}
+
+test("HC keyboard pickup keeps a 2px ring distinct from ordinary 1px focus", () => {
+  for (const [name, theme] of Object.entries(hcOutlineThemes)) {
+    assert.equal(outlineWidth(".commit:focus-visible", theme.bodyClasses), 1, `${name}: ordinary focus is 1px`);
+    assert.equal(outlineWidth(".commit.keyboard-pickup", theme.bodyClasses), 2, `${name}: keyboard pickup is 2px`);
+    assert.ok(
+      ratio(theme.focusBorder, theme.pickupBackground) >= 3,
+      `${name}: the pickup ring stays visible on its fill`
+    );
+  }
+});
+
+// ------------------------------------------------ banner layout (F5: #7)
+test("banner content scrolls while its action bar stays fixed and opaque", () => {
+  assert.equal(declaration(".banner", "max-height"), "45vh", "the banner keeps its viewport bound");
+  assert.equal(declaration(".banner", "box-sizing"), "border-box", "45vh includes the banner's padding and border");
+  assert.equal(declaration(".banner", "overflow-y"), "hidden", "the banner itself no longer scrolls the actions away");
+  assert.equal(declaration(".banner-body", "overflow-y"), "auto", "the diagnostic body owns the scroll");
+  assert.equal(declaration(".banner-body", "min-height"), "0", "the flex child is allowed to shrink below its content");
+  assert.equal(declaration(".banner-footer", "background"), "inherit", "the fixed action bar paints the banner's own opaque fill");
+  assert.equal(declaration(".banner-footer", "flex"), "0 0 auto", "the action bar never shrinks out of the banner");
+});
+
+// --------------------------------------------------- short menu (F5: #11)
+test("the context menu caps its height and scrolls internally", () => {
+  assert.equal(declaration(".menu", "max-height"), "calc(100vh - 8px)", "the menu never grows past the viewport");
+  assert.equal(declaration(".menu", "overflow-y"), "auto", "a taller menu scrolls instead of clipping");
+  assert.equal(declaration(".menu", "box-sizing"), "border-box", "the cap includes padding and border");
+});
+
+// --------------------------------------- audit-token resolver (P2-2)
+let harnessPromise: Promise<any> | undefined;
+
+function auditHarness(): Promise<any> {
+  if (!harnessPromise) {
+    // Keep the dynamic import out of TypeScript's CommonJS transform: the
+    // harness is ESM and `import()` inside a Function body is left untouched.
+    const load = new Function("url", "return import(url)") as (url: string) => Promise<any>;
+    harnessPromise = load(pathToFileURL(path.join(root, "scripts", "ui-screenshot.mjs")).href);
+  }
+  return harnessPromise;
+}
+
+test("the audit resolver registers every stylesheet token across alias and expression forms", async () => {
+  const tokenIds = [...new Set([...stylesheet.matchAll(/var\((--vscode-[\w-]+)/g)].map((match) => match[1]))]
+    .map((token) => token.replace(/^--vscode-/, "").replace(/-/g, "."));
+  const palette = '{dark:"#101010",light:"#202020",hcDark:"#303030",hcLight:"#404040"}';
+  const fixture = tokenIds.map((id, index) => {
+    if (id.startsWith("terminal.ansi")) {
+      return `"${id}":{index:${index},defaults:${palette}}`;
+    }
+    if (id === "foreground") {
+      return `var baseForeground=V("foreground",${palette},h(1))`;
+    }
+    if (id === "button.foreground") {
+      return 'V("button.foreground",he.white,h(2))';
+    }
+    if (id === "input.foreground" || id === "editorHoverWidget.foreground") {
+      return `V("${id}",baseForeground,h(3))`;
+    }
+    if (id === "widget.shadow") {
+      return 'V("widget.shadow",{dark:gt(he.black,.36),light:gt(he.black,.16),hcDark:null,hcLight:null},h(4))';
+    }
+    return `V("${id}",${palette},h(5))`;
+  }).join(";");
+
+  const harness = await auditHarness();
+  const defaults = harness.readColorDefaults({ source: fixture }) as Record<string, Record<string, string | null>>;
+  const vars: Record<string, string> = {};
+  for (const [id, value] of Object.entries(defaults)) {
+    for (const colour of Object.values(value)) {
+      if (colour) vars[`--vscode-${id.replace(/\./g, "-")}`] = colour;
+    }
+  }
+
+  assert.deepEqual(
+    harness.unresolvedTokens(vars, stylesheet),
+    [],
+    "no stylesheet token falls through the parser; this is a zero-unresolved upper bound"
+  );
+  assert.equal(defaults["button.foreground"].hcLight, "#ffffff", "a spec constant resolves for every kind");
+  assert.equal(defaults["input.foreground"].hcLight, "#404040", "a `var ` alias resolves by kind");
+  assert.equal(defaults["terminal.ansiBrightCyan"].hcLight, "#404040", "terminal ANSI defaults are scanned");
 });

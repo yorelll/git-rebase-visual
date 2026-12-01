@@ -91,7 +91,10 @@
     // The search box owns its own selection restore (captureSearchFocus); do
     // not compete with it here.
     if (el.classList?.contains("commit-search")) return null;
-    if (el === bannerEl) return { kind: "banner" };
+    // Only the `.banner-body` scroll container is focusable now; the outer
+    // banner is not. Both map to the same identity so a rebuild can re-find
+    // whichever element is currently the tab stop.
+    if (el === bannerEl || el.closest?.(".banner-body")) return { kind: "banner" };
     // A collapsed locked run is represented by its focusable <summary>. The
     // hash list is the run's stable identity; the detail rows are rebuilt on
     // every list refresh and a node reference would point at the removed copy.
@@ -159,7 +162,10 @@
   function focusTargetFor(identity) {
     let target = null;
     if (identity.kind === "commit") target = [...listEl.querySelectorAll(".commit")].find((row) => row.dataset.hash === identity.hash) || null;
-    else if (identity.kind === "banner") target = bannerEl.hasAttribute("tabindex") ? bannerEl : null;
+    else if (identity.kind === "banner") {
+      const body = bannerBodyEl();
+      target = body && body.hasAttribute("tabindex") ? body : null;
+    }
     else if (identity.kind === "banner-action") target = findByData(bannerEl, "action", identity.action);
     else if (identity.kind === "locked-run") {
       const details = [...listEl.querySelectorAll("details.locked-run")].find((candidate) => candidate.dataset.lockedRun === identity.key);
@@ -191,7 +197,8 @@
       if (row) candidates.push(row, ...row.querySelectorAll("button"));
       candidates.push(changesEl.querySelector(".changes-more > summary"));
     } else if (identity.kind === "banner" || identity.kind === "banner-action") {
-      candidates.push(bannerEl);
+      const body = bannerBodyEl();
+      candidates.push(body || bannerEl);
       candidates.push(...bannerEl.querySelectorAll("button:not(.danger-btn)"));
     }
     candidates.push(listEl.querySelector(".commit-search"));
@@ -298,7 +305,11 @@
   function button(label, onClick, options = {}) {
     const b = document.createElement("button");
     b.type = "button"; b.className = "btn" + (options.primary ? " primary" : "") + (options.danger ? " danger-btn" : "") + (options.className ? " " + options.className : "");
-    b.textContent = label; b.disabled = !!options.disabled; b.title = options.title || "";
+    // A natively disabled button leaves the tab order and cannot expose why it
+    // is inert. Banner amend/new use this mode so they stay reachable and
+    // describe themselves, matching the menu's `aria-disabled` pattern.
+    const ariaDisabled = !!options.disabled && !!options.ariaDisabled;
+    b.textContent = label; b.disabled = !!options.disabled && !ariaDisabled; b.title = options.title || "";
     // An icon-only button's text content is a symbol, so `textContent` is a
     // useless accessible name. `ariaLabel` carries the spoken action; `title`
     // stays the pointer tooltip. Text buttons deliberately do not get one:
@@ -307,7 +318,14 @@
     // Stable identity for focus restoration across a refresh; the label is
     // localized copy, the action is a fixed key.
     if (options.action) b.dataset.action = options.action;
-    if (!b.disabled) b.onclick = onClick;
+    if (ariaDisabled) {
+      b.setAttribute("aria-disabled", "true");
+      b.setAttribute("aria-description", options.disabledReason || "");
+      b.addEventListener("click", (event) => {
+        event.preventDefault(); event.stopPropagation();
+        announce(options.disabledReason || "此操作当前不可用。");
+      });
+    } else if (!b.disabled) b.onclick = onClick;
     return b;
   }
 
@@ -340,21 +358,23 @@
     ]);
   }
   let lastBannerKey = null;
-  // The banner is a scroll container, not a natural tab stop. Give it
-  // `tabindex="0"` only while it actually overflows (`scrollHeight >
-  // clientHeight`), so PageDown can scroll the diagnostic text; remove it
+  function bannerBodyEl() { return bannerEl.querySelector(".banner-body"); }
+  // The banner's diagnostic body is the scroll container, not a natural tab
+  // stop. Give it `tabindex="0"` only while it actually overflows
+  // (`scrollHeight > clientHeight`), so PageDown can scroll the text; remove it
   // again when the content fits, otherwise every banner steals a Tab press.
   // Re-evaluated after each rebuild and on resize.
   function updateBannerFocusability() {
-    if (bannerEl.classList.contains("hidden")) {
-      if (bannerEl.hasAttribute("tabindex")) bannerEl.removeAttribute("tabindex");
-      return;
-    }
-    const scrollable = bannerEl.scrollHeight > bannerEl.clientHeight;
+    const body = bannerBodyEl();
+    // A stale tabindex on the outer banner is never useful now that only the
+    // body scrolls; clear it in case an older render left one behind.
+    if (bannerEl.hasAttribute("tabindex")) bannerEl.removeAttribute("tabindex");
+    if (!body) return;
+    const scrollable = body.scrollHeight > body.clientHeight;
     if (scrollable) {
-      if (bannerEl.getAttribute("tabindex") !== "0") bannerEl.setAttribute("tabindex", "0");
-    } else if (bannerEl.hasAttribute("tabindex")) {
-      bannerEl.removeAttribute("tabindex");
+      if (body.getAttribute("tabindex") !== "0") body.setAttribute("tabindex", "0");
+    } else if (body.hasAttribute("tabindex")) {
+      body.removeAttribute("tabindex");
     }
   }
 
@@ -370,19 +390,27 @@
     const focus = captureFocusIdentity();
     bannerEl.innerHTML = "";
     if (!state.rebaseInProgress) {
-      if (state.error) { bannerEl.className = "banner error"; bannerEl.textContent = state.error; bannerEl.classList.remove("hidden"); }
+      if (state.error) {
+        bannerEl.className = "banner error";
+        const body = document.createElement("div"); body.className = "banner-body"; body.textContent = state.error;
+        bannerEl.appendChild(body);
+        bannerEl.classList.remove("hidden");
+      }
       else if (state.recoveryNotice) {
         // Persistent, dismissible recovery banner. The commit list stays usable
         // underneath: a stale bookkeeping record must never hide history.
         bannerEl.className = "banner recovery";
         const titleEl = document.createElement("div"); titleEl.className = "banner-title"; titleEl.textContent = "待恢复的改动";
         const textEl = document.createElement("div"); textEl.textContent = state.recoveryNotice;
+        const body = document.createElement("div"); body.className = "banner-body"; body.append(titleEl, textEl);
+        const footer = document.createElement("div"); footer.className = "banner-footer";
         const actions = document.createElement("div"); actions.className = "banner-actions";
         actions.append(
           button("打开日志", () => vscode.postMessage({ type: "openLogs" }), { action: "open-logs" }),
           button("关闭提示", () => vscode.postMessage({ type: "dismissRecoveryNotice" }), { action: "dismiss-recovery" })
         );
-        bannerEl.append(titleEl, textEl, actions);
+        footer.appendChild(actions);
+        bannerEl.append(body, footer);
         bannerEl.classList.remove("hidden");
       }
       else bannerEl.classList.add("hidden");
@@ -409,7 +437,8 @@
     const guideEl = document.createElement("div"); guideEl.textContent = guidance;
     const progress = document.createElement("div"); progress.className = "banner-progress";
     progress.textContent = state.totalSteps === undefined ? "进度 unknown（外部 rebase 无法可靠映射）" : `步骤 ${Math.min((state.completedSteps || 0) + 1, state.totalSteps)} / ${state.totalSteps}`;
-    bannerEl.append(titleEl, guideEl, progress);
+    const body = document.createElement("div"); body.className = "banner-body"; body.append(titleEl, guideEl, progress);
+    const footer = document.createElement("div"); footer.className = "banner-footer";
     if (isEditStop) {
       const editActions = document.createElement("div"); editActions.className = "edit-actions";
       const counts = document.createElement("div"); counts.className = "edit-counts";
@@ -417,16 +446,17 @@
       editActions.appendChild(counts);
       const amendLabel = `追加到 ${short(stopped.hash)} (amend)…`;
       editActions.append(
-        button(amendLabel, () => vscode.postMessage({ type: "openCompose", mode: "commit", hash: stopped.hash, ai: false, thenEdit: true, editKind: "amend" }), { primary: true, disabled: !state.hasStaged, action: "amend-commit", title: state.hasStaged ? "编辑 message 后 amend 当前 edit commit" : "请先在 SCM 中暂存改动。" }),
-        button("新建 commit…", () => vscode.postMessage({ type: "openCompose", mode: "staged", ai: false, thenEdit: false, editKind: "new" }), { disabled: !state.hasStaged, action: "new-commit", title: state.hasStaged ? "创建新 commit；变基暂停时不调用 AI。" : "请先在 SCM 中暂存改动。" })
+        button(amendLabel, () => vscode.postMessage({ type: "openCompose", mode: "commit", hash: stopped.hash, ai: false, thenEdit: true, editKind: "amend" }), { primary: true, disabled: !state.hasStaged, ariaDisabled: true, action: "amend-commit", title: state.hasStaged ? "编辑 message 后 amend 当前 edit commit" : "请先在 SCM 中暂存改动。", disabledReason: state.hasStaged ? "" : "请先在 SCM 中暂存改动。" }),
+        button("新建 commit…", () => vscode.postMessage({ type: "openCompose", mode: "staged", ai: false, thenEdit: false, editKind: "new" }), { disabled: !state.hasStaged, ariaDisabled: true, action: "new-commit", title: state.hasStaged ? "创建新 commit；变基暂停时不调用 AI。" : "请先在 SCM 中暂存改动。", disabledReason: state.hasStaged ? "" : "请先在 SCM 中暂存改动。" })
       );
-      bannerEl.appendChild(editActions);
+      footer.appendChild(editActions);
     }
     const actions = document.createElement("div"); actions.className = "banner-actions";
     actions.appendChild(button("Continue", () => vscode.postMessage({ type: "continueRebase" }), { primary: true, disabled: isConflict, action: "continue-rebase", title: isConflict ? `还有 ${state.conflictCount} 个文件未解决；解决并暂存后才能 Continue。` : "" }));
     if (isConflict) actions.appendChild(button("Skip（丢弃 patch）", () => vscode.postMessage({ type: "skipRebase" }), { danger: true, action: "skip-rebase" }));
     actions.appendChild(button("Abort", () => vscode.postMessage({ type: "abortRebase" }), { danger: true, action: "abort-rebase" }));
-    bannerEl.appendChild(actions);
+    footer.appendChild(actions);
+    bannerEl.append(body, footer);
     bannerEl.classList.remove("hidden");
     updateBannerFocusability();
     restoreFocusIdentity(focus);
@@ -546,7 +576,13 @@
     }
     const more = document.createElement("details"); more.className = "changes-more"; more.open = changesMoreOpen || atEditStop;
     more.addEventListener("toggle", () => { changesMoreOpen = more.open; persistUi(); });
-    const summary = document.createElement("summary"); summary.textContent = atEditStop ? "本次 edit stop 的文件" : "更多提交选项"; summary.dataset.action = "changes-more"; more.appendChild(summary);
+    // This is the only entry to the Changes file list, so the label must say
+    // what it shows. The tooltip and accessible name repeat the same copy; the
+    // old "更多提交选项" promised more commit actions instead.
+    const summary = document.createElement("summary");
+    const moreLabel = atEditStop ? "本次 edit stop 的文件" : "查看改动文件";
+    summary.textContent = moreLabel; summary.title = moreLabel; summary.setAttribute("aria-label", moreLabel);
+    summary.dataset.action = "changes-more"; more.appendChild(summary);
     appendChangeFiles(more, state.changes || []);
     changesEl.appendChild(more);
   }
@@ -603,23 +639,22 @@
     return identity;
   }
   function lockedRunKey(commits) { return commits.map((c) => c.hash).join(":"); }
-  function compactAuthor(name) {
-    const normalized = String(name || "?").trim();
-    return normalized.slice(0, 2) || "?";
-  }
   function runSummary(commits) {
     const authors = new Map();
-    commits.forEach((c) => authors.set(c.author, (authors.get(c.author) || 0) + 1));
-    const authorText = [...authors].map(([name, count]) => `${compactAuthor(name)} ×${count}`).join(" · ");
-    const pending = commits.some(commitIsPending) ? " · replay" : "";
-    return `🔒 : ${commits.length} lock · no push${authorText ? ` · ${authorText}` : ""}${pending}`;
+    commits.forEach((c) => authors.set(c.author || "未知作者", (authors.get(c.author || "未知作者") || 0) + 1));
+    // The visible summary and the accessible name have to tell the same story
+    // in the same language. The old compact string mixed English fragments
+    // ("3 lock · no push · Sa ×1") with a Chinese aria-label.
+    const authorText = [...authors].map(([name, count]) => `${name} ${count}`).join(" / ");
+    const pending = commits.some(commitIsPending) ? " · 含待重放 commit" : "";
+    return `🔒 ${commits.length} 个已锁定 commit · 不会被推送${authorText ? ` · ${authorText}` : ""}${pending}`;
   }
   function runSummaryAria(commits) {
     const authors = new Map();
     commits.forEach((c) => authors.set(c.author || "未知作者", (authors.get(c.author || "未知作者") || 0) + 1));
-    // The compact text carries " · replay" for a not-yet-replayed commit, and
-    // the individual row labels already announce 待重放; the run's accessible
-    // name must not be the one place that drops the fact.
+    // The compact text carries " · 含待重放 commit" for a not-yet-replayed
+    // commit, and the individual row labels already announce 待重放; the run's
+    // accessible name must not be the one place that drops the fact.
     const pending = commits.some(commitIsPending) ? "；其中包含尚未重放的 commit" : "";
     return `已锁定 ${commits.length} 个 commit，不会被推送${pending}；${[...authors].map(([name, count]) => `${name} ${count} 个`).join("，")}`;
   }
@@ -972,8 +1007,12 @@
     });
     row.addEventListener("contextmenu", (event) => {
       event.preventDefault();
+      // `selectContextTarget` rebuilds the list, so `row` is a detached node
+      // afterwards. Remember the stable identity and let `openMenu` re-find the
+      // live row rather than storing the removed node for focus restoration.
+      const focus = { kind: "commit", hash: c.hash };
       selectContextTarget(c);
-      openMenu(event.clientX, event.clientY, c, row);
+      openMenu(event.clientX, event.clientY, c, focus);
     });
     row.addEventListener("click", (event) => selectRow(event, c));
     row.addEventListener("keydown", (event) => rowKeydown(event, c));
@@ -1016,7 +1055,18 @@
     if (selectedHashes.size) { selectedHashes.clear(); selectionAnchor = null; renderList(); }
   }
   function rowKeydown(event, c) {
-    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); selectContextTarget(c); const r = event.currentTarget.getBoundingClientRect(); openMenu(r.left + 8, r.bottom, c, event.currentTarget, { instant: true }); return; }
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      // The rebuild inside `selectContextTarget` replaces this row node. Its
+      // rect would still describe the old element and restoring focus to it
+      // drops focus to <body>; use the stable hash identity and the live row.
+      const focus = { kind: "commit", hash: c.hash };
+      selectContextTarget(c);
+      const liveRow = [...listEl.querySelectorAll(".commit")].find((row) => row.dataset.hash === c.hash) || event.currentTarget;
+      const r = liveRow.getBoundingClientRect();
+      openMenu(r.left + 8, r.bottom, c, focus, { instant: true });
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key === " ") { event.preventDefault(); selectRow({ ctrlKey: true, target: event.currentTarget }, c); return; }
     // Roving tabindex navigation. Distinct from Alt+↑↓ (reorder) and from
     // Ctrl+Space (selection): arrows only move the focus/active row. These
@@ -1207,7 +1257,12 @@
     focusMenu(firstEnabled < 0 ? 0 : firstEnabled);
   }
   function openMenu(x, y, c, origin, options = {}) {
-    hideTooltip(); menuRestoreFocus = origin || document.activeElement; menuEl.innerHTML = "";
+    hideTooltip();
+    // Store an identity, not a node: the list may have been rebuilt between the
+    // key/pointer event and this call. An Element origin (legacy callers) is
+    // converted to its stable identity here.
+    menuRestoreFocus = origin && origin.kind ? origin : focusIdentityFor(origin || document.activeElement);
+    menuEl.innerHTML = "";
     const multi = selectedMultiple(); const count = selectedHashes.size;
     const header = document.createElement("div"); header.className = "menu-header"; header.textContent = multi ? `已选择 ${count} 个 commit` : `${short(c.hash)} · ${c.subject}`; menuEl.append(header, sep());
     if (multi) {
@@ -1246,11 +1301,22 @@
   }
   function sendCompose(c, ai) { vscode.postMessage({ type: "openCompose", mode: "commit", hash: c.hash, ai, thenEdit: false }); }
   function send(type, c) { vscode.postMessage({ type, hash: c.hash }); }
-  function closeMenu() { if (menuEl.classList.contains("hidden")) return; menuClosing = true; menuEl.classList.add("hidden"); menuEl.innerHTML = ""; const restore = menuRestoreFocus; menuRestoreFocus = null; restore?.focus?.(); menuClosing = false; }
-  document.addEventListener("click", (event) => { if (!menuEl.contains(event.target)) closeMenu(); clearSelection(event); }); document.addEventListener("contextmenu", (event) => { if (!event.target.closest(".commit")) { closeMenu(); clearSelection(event); } });
+  function closeMenu(options = {}) {
+    if (menuEl.classList.contains("hidden")) return;
+    menuClosing = true; menuEl.classList.add("hidden"); menuEl.innerHTML = "";
+    const restore = menuRestoreFocus; menuRestoreFocus = null;
+    // Escape and choosing an item return to the trigger. A click elsewhere,
+    // scroll or resize must not pull focus back and steal it from the new
+    // target the user just interacted with.
+    if (options.restoreFocus !== false) restoreFocusIdentity(restore);
+    menuClosing = false;
+  }
+  document.addEventListener("click", (event) => { if (!menuEl.contains(event.target)) closeMenu({ restoreFocus: false }); clearSelection(event); }); document.addEventListener("contextmenu", (event) => { if (!event.target.closest(".commit")) { closeMenu({ restoreFocus: false }); clearSelection(event); } });
   // Scroll can only close the DOM menu. It deliberately neither calls
   // postMessage nor persistUi; __grvUiTrace exposes that invariant to tests.
-  document.addEventListener("scroll", () => { menuScrollCloseCount++; closeMenu(); }, true); window.addEventListener("resize", () => { closeMenu(); updateBannerFocusability(); });
+  // Scrolling *inside* the capped menu must not close it: keyboard focus moves
+  // the item into view and emits a scroll event on the menu itself.
+  document.addEventListener("scroll", (event) => { if (menuEl.contains(event.target)) return; menuScrollCloseCount++; closeMenu({ restoreFocus: false }); }, true); window.addEventListener("resize", () => { closeMenu({ restoreFocus: false }); updateBannerFocusability(); });
 
   // Commit detail belongs to the sidebar: a hover opens a floating tooltip over
   // the adjacent timeline area. It is dismissed as soon as the pointer leaves
@@ -1345,7 +1411,7 @@
       renderBanner();
     } else if (m.type === "detail") showDetail(m);
     else if (m.type === "inlineToast") showInlineToast(m.message, m.duration);
-    else if (m.type === "closeMenu") closeMenu();
+    else if (m.type === "closeMenu") closeMenu({ restoreFocus: false });
   });
   // Expose only a narrow trace hook for non-browser regression harnesses. It is
   // deliberately read-only and proves scroll closes menu without postMessage/state mutation.

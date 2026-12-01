@@ -50,12 +50,18 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
-  color: var(--vscode-notificationsInfoIcon-foreground, var(--vscode-foreground));
+  /* The info-icon token is tuned for a glyph, not for 12px body copy: on the
+     dark info fill it resolves to 3.96:1 and on the light fill 2.93:1. The
+     notification body uses the normal foreground pair instead. */
+  color: var(--vscode-foreground);
   background: var(--vscode-inputValidation-infoBackground, var(--vscode-list-activeSelectionBackground));
   border-bottom: 1px solid var(--vscode-inputValidation-infoBorder, var(--vscode-focusBorder));
 }
 
 .banner {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
   padding: 7px 10px;
   font-size: 11.5px;
   line-height: 1.4;
@@ -63,23 +69,28 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   /* A Git failure can be hundreds of characters, and the banner sits in normal
      flow above the list: without a bound a 900-character error pushed `#list`
      almost out of the viewport (546px banner / 64px list at 340px; 739px / 0 at
-     260px). Cap the banner below half the viewport and let it scroll
-     internally, so the list keeps a usable slice (271px of 720px at 340px
-     width; 0 -> 271px at 260px width).
+     260px). Cap the banner below half the viewport; at 340x720 the capped
+     banner is 324px and still leaves 286px for the list.
 
-     The actions stay inside that scroll area. They are reachable by scrolling
-     the banner, and Tab scrolls a focused button into view. A `position: sticky`
-     action bar was rejected: it would float over the diagnostic text while the
-     user reads it and would need a variant-specific opaque backdrop, while the
-     review only requires the actions to be reachable, not permanently visible.
-
-     Known boundary: `45vh` applies to every banner variant, so on a short
-     viewport an ordinary banner may also scroll instead of showing in full: the
-     compact edit banner starts at roughly 333px, where 45vh plus padding falls
-     below its 165px; taller variants start at up to about 367px. Its actions
-     stay reachable through the same internal scroll. */
+     Only the diagnostic body scrolls. The action bar is a flex sibling below
+     it, so Continue/Skip/Abort stay visible at the bottom instead of scrolling
+     away with a 30-file conflict list. The footer inherits the variant fill so
+     the scrolling text never shows through the buttons. */
   max-height: 45vh;
+  overflow-y: hidden;
+}
+
+.banner-body {
+  /* A flex item's automatic minimum is its content size; without `min-height:
+     0` the body would refuse to shrink and the footer would be pushed out of
+     the 45vh cap instead of the body becoming the scrollport. */
+  min-height: 0;
   overflow-y: auto;
+}
+
+.banner-footer {
+  flex: 0 0 auto;
+  background: inherit;
 }
 
 .banner.error {
@@ -522,6 +533,7 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
 .commit:focus-visible,
 .menu .item:focus-visible,
 .banner:focus-visible,
+.banner-body:focus-visible,
 .btn:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: -1px;
@@ -538,7 +550,8 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
    is therefore as visible as the text on every variant: 8.03 / 7.56 / 8.81
    dark and 8.68 / 9.14 / 10.09 light on error/info/warning. Only the colour
    changes; the 1px inset geometry stays on the shared rule above. */
-.banner:focus-visible {
+.banner:focus-visible,
+.banner-body:focus-visible {
   outline-color: var(--vscode-foreground);
 }
 
@@ -706,6 +719,16 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   outline-color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
 }
 
+/* Selection and keyboard focus shared the same 1px `focusBorder` ring; only a
+   1px offset difference told them apart. A focused selected row now gets a
+   thicker ring, in a token the theme pairs with the selection surface, so the
+   focused row is distinguishable at a glance. The fallback ring is the normal
+   foreground, which still clears 3:1 on both inactive-selection fills. */
+.commit.selected:focus-visible {
+  outline: 2px solid var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
+  outline-offset: -2px;
+}
+
 .commit .stopped-badge {
   flex: 0 0 auto;
   align-self: center;
@@ -739,6 +762,13 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
      positioned with a 4px margin on both sides, so leave 8px for those margins
      and let the label shrink instead of the box. */
   max-width: calc(100vw - 8px);
+  /* The menu can be taller than a short sidebar; at 340x400 it used to start at
+     y=4 and end at 504, with the danger actions below the viewport. Cap it to
+     the same 4px margins the positioning code uses, and scroll the items
+     internally. `box-sizing` keeps padding/border inside that cap. */
+  box-sizing: border-box;
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
   background: var(--vscode-menu-background, var(--vscode-editor-background));
   color: var(--vscode-menu-foreground, var(--vscode-foreground));
   border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border));
@@ -816,8 +846,11 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
 .menu .item:hover kbd,
 .menu .item:focus-visible kbd { color: inherit; }
 
+/* `errorForeground` is the editor squiggle red, not body-size error copy: it
+   reached only 2.93:1 on the light menu and 3.35:1 on the old event fills. The
+   list-error pair is the theme's readable red for list text. */
 .menu .item.danger {
-  color: var(--vscode-errorForeground, var(--vscode-inputValidation-errorForeground));
+  color: var(--vscode-list-errorForeground, var(--vscode-errorForeground, var(--vscode-inputValidation-errorForeground)));
 }
 
 /* `.item.danger` comes after `.item:hover` at the same specificity, so its red
@@ -832,9 +865,20 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   background: var(--vscode-menu-border, var(--vscode-panel-border));
 }
 
+/* `opacity: .5` dimmed the selected surface along with the text, leaving the
+   focused row at 1.56:1 (light) and 3.52:1 (dark). Dim only the ink; the
+   selection fill stays fully opaque and the item remains in the arrow cycle
+   with `aria-disabled`. */
 .menu .item.disabled {
-  opacity: 0.5;
+  color: var(--vscode-disabledForeground, var(--vscode-descriptionForeground));
   cursor: not-allowed;
+}
+/* A disabled item can still hold focus. Keep the same selection pair as an
+   enabled row so its reason is readable while focused/hovered. */
+.menu .item.disabled:hover,
+.menu .item.disabled:focus-visible {
+  background: var(--vscode-menu-selectionBackground);
+  color: var(--vscode-menu-selectionForeground);
 }
 
 .btn {
@@ -913,9 +957,44 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   opacity: 0.5;
   cursor: not-allowed;
 }
+/* `aria-disabled` buttons stay in the tab order, so `.btn:disabled` no longer
+   matches them. They remain readable controls: keyboard users have to read the
+   label and `aria-description`, so the WCAG disabled-control exemption does not
+   apply. `disabledForeground` carries an alpha channel in the default themes
+   (#CCCCCC80 dark, #61616180 light), and the effective values fall to 3.23/2.00
+   on the secondary fills and 1.65/1.05 on the primary fills. Use the opaque ink
+   the theme pairs with each fill instead:
+     primary   button-foreground          4.53 dark, 6.31 light,
+                                          21.00 hc_black, 8.98 hc_light
+     secondary button-secondaryForeground 8.10 dark, 8.89 light,
+                                          21.00 hc_black, 14.55 hc_light
+   No dimmer opaque token clears 4.5 on the Dark Modern primary fill (#0078D4:
+   white is 4.53 and #E5E5E5 already drops to 3.59), so the cursor is the visual
+   disabled cue for that one pair; the controls stay fully readable. Do not use
+   `opacity` here: it would dim the icon and focus ring too, and lower every one
+   of those numbers. */
+.btn[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+.btn.primary[aria-disabled="true"] {
+  color: var(--vscode-button-foreground);
+}
+.btn:not(.primary)[aria-disabled="true"] {
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+}
 
+/* Same red-token correction as the menu: the editor red is 3.88:1 on the dark
+   secondary fill and 2.66:1 on the light one. `list-errorForeground` is the
+   registry pair intended for list/button-size error text. */
 .danger-btn {
-  color: var(--vscode-errorForeground, var(--vscode-button-secondaryForeground));
+  color: var(--vscode-list-errorForeground, var(--vscode-errorForeground, var(--vscode-button-secondaryForeground)));
+}
+/* The lighter secondary hover fill drops the dark list-error red to 4.37:1 and
+   the light one to 4.47:1, so hover keeps the readable resting fill and adds an
+   inset red ring for the state change. */
+.danger-btn:hover:not(:disabled) {
+  background: var(--vscode-button-secondaryBackground);
+  box-shadow: inset 0 0 0 1px var(--vscode-list-errorForeground, var(--vscode-errorForeground));
 }
 
 .sr-only {
