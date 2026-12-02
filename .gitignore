@@ -29,3 +29,6 @@ docs/*
 .codegraph/
 pic_ref/
 coverage/
+
+# Agent-only instructions: kept in the working tree, never published.
+CLAUDE.md
