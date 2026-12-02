@@ -30,6 +30,7 @@ import {
   continueRebase,
   abortRebase,
   resolveBase,
+  rebaseOntoHash,
   RebaseItem,
   RebaseBase,
 } from "../git/rebaseEngine";
@@ -49,6 +50,7 @@ import {
   stashPopManual,
   commitIndex,
   commitAll,
+  readStashList,
 } from "../git/worktree";
 import { LockStore } from "../lock/lockStore";
 import {
@@ -110,8 +112,10 @@ import { redactLogLine } from "../diagnostics/fileLogger";
 import { errorDiagnostic, logDiagnostic } from "../diagnostics/diagnostics";
 import {
   PendingAppendRecord,
+  PendingExtractRecord,
   PendingReconcile,
   reconcilePendingAppend,
+  reconcilePendingExtract,
   reconcilePendingStash,
   recoveryCommands,
   resetDecision,
@@ -131,6 +135,7 @@ import {
 
 const PENDING_STASH_KEY = "gitRebaseVisual.pendingStash";
 const PENDING_APPEND_KEY = "gitRebaseVisual.pendingAppend";
+const PENDING_EXTRACT_KEY = "gitRebaseVisual.pendingExtract";
 let inlineToastSink: ((message: string, duration?: number) => void) | undefined;
 /** One busy-feedback pair per owner per window, so repeated clicks stay quiet. */
 const BUSY_FEEDBACK_WINDOW_MS = 2000;
@@ -154,6 +159,7 @@ const BUSY_FEEDBACK_WINDOW_MS = 2000;
 export const LOCK_AUDIT_SCAN_LIMIT = 512;
 
 type PendingAppend = PendingAppendRecord;
+type PendingExtract = PendingExtractRecord;
 
 interface FromWebview {
   type: string;
@@ -252,7 +258,12 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     this.statusBar.command = "gitRebaseVisual.reveal";
     this.statusBar.tooltip = "显示 Git Rebase Visual";
-    this.compose = new ComposePanel(ctx.extensionUri, (message) => this.onMessage(message));
+    this.compose = new ComposePanel(
+      ctx.extensionUri,
+      (message) => this.onMessage(message),
+      // Covers a native tab close too, which never posts `closeCompose`.
+      () => this.generationCancel?.abort()
+    );
     inlineToastSink = (message, duration) => this.postInlineToast(message, duration);
     ctx.subscriptions.push(this.output, this.statusBar, this.compose, new vscode.Disposable(() => {
       if (inlineToastSink) inlineToastSink = undefined;
@@ -1032,7 +1043,28 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         );
       }
     }
-    if (!this.getPendingStash(root) && !this.getPendingAppend(root)) {
+    const extract = this.getPendingExtract(root);
+    if (extract) {
+      if (!extract.changeStash) {
+        // The pre-stash intent is awaiting label adoption; there is no sha to
+        // probe or command to offer yet. Startup recovery will finish it.
+        kept.push("代码回退快照记录尚未完成（stash sha 未写入，等待认领）");
+      } else {
+        const presence = await stashPresence(root, extract.changeStash);
+        const decision = resetDecision(presence);
+        if (decision.action === "clear") {
+          await this.clearPendingExtract(root);
+          cleared.push(`代码回退记录 ${extract.changeStash.slice(0, 7)}（${decision.reason}）`);
+        } else {
+          const name = await stashNameForSha(root, extract.changeStash);
+          const label = name ?? `sha ${extract.changeStash.slice(0, 7)}（当前无法解析 stash@{n}）`;
+          kept.push(
+            `代码回退快照 ${label} ${decision.reason}；可手动执行 ${recoveryCommands(name, extract.changeStash, presence)[0].command}`
+          );
+        }
+      }
+    }
+    if (!this.getPendingStash(root) && !this.getPendingAppend(root) && !this.getPendingExtract(root)) {
       this.pendingWarnings = clearPendingWarnings(this.pendingWarnings);
     }
     this.recoveryNotice = currentBannerText(this.pendingWarnings);
@@ -1277,6 +1309,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           if (m.dirty === true) {
             toast("info", "Compose 已关闭；未应用的草稿已保留，重新打开同一目标可恢复。");
           }
+          // `close()` disposes the panel, whose dispose hook aborts an
+          // in-flight generation (the same hook covers a native tab close).
           this.compose.close();
           break;
         case "cancelGeneration":
@@ -1287,6 +1321,12 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           break;
         case "appendStaged":
           await this.appendStagedToCommit(cwd!, m.hash);
+          break;
+        case "revertToWorktree":
+          await this.revertCommitTo(cwd!, m.hash, "worktree");
+          break;
+        case "revertToIndex":
+          await this.revertCommitTo(cwd!, m.hash, "index");
           break;
         case "generate":
           await this.generate(cwd!, m.mode, m.hash, m.extra ?? "", m.sessionId, m.revision);
@@ -1356,6 +1396,37 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
             }
             return;
           }
+          // A revert transaction that has captured the target's content but has
+          // not run `rebase --skip` yet is still at the `edit` stop. Continuing
+          // there would commit the reset state instead of dropping the target,
+          // so the only safe ways out are Skip or Abort.
+          const pendingExtract = this.getPendingExtract(this.root!);
+          if (pendingExtract && !pendingExtract.changeStash) {
+            toast(
+              "warn",
+              "代码回退事务的恢复快照记录尚未完成。请选择 Abort 恢复原历史，或重新加载窗口后再继续。"
+            );
+            return;
+          }
+          if (
+            pendingExtract &&
+            (await rebaseAtEditStop(cwd!)) &&
+            (await rebaseStoppedSha(cwd!)) === pendingExtract.targetHash
+          ) {
+            const name = await this.stashNameBySha(cwd!, pendingExtract.changeStash);
+            const text = `代码回退事务尚未结束：目标 commit 仍在 edit 停靠点，回退内容保存在 ${name}（sha ${pendingExtract.changeStash.slice(0, 7)}）。请选择 Abort 以恢复原历史，或手动执行 git rebase --skip 丢弃该 commit 后继续；此处不能 Continue。`;
+            const observed = observePendingWarning(
+              this.pendingWarnings,
+              pendingExtract.changeStash,
+              "代码回退尚未越过 edit 停靠",
+              text
+            );
+            this.pendingWarnings = observed.state;
+            if (observed.shouldNotify) {
+              toast("warn", text);
+            }
+            return;
+          }
           const r = await continueRebase(cwd!);
           if (!r.ok) {
             toast("error", r.message || "Continue 失败，请检查 Output。");
@@ -1371,6 +1442,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
             if (!appendRestored) {
               await this.refresh();
               return;
+            }
+            // Only layer the extract snapshot after the user's own autostash has
+            // been restored; otherwise two restores would fight over one index.
+            if (!this.getPendingStash(this.root!)) {
+              await this.recoverPendingExtract(cwd!, this.root!);
             }
             if (r.ok && this.pendingRewrite) {
               const pending = this.pendingRewrite;
@@ -1411,6 +1487,15 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           await this.tryRefreshReadOnly("abort");
           await this.recoverPendingStash(cwd!, this.root!);
           await this.restorePendingAppend(cwd!, this.root!, true);
+          // The original history is back, so the extract snapshot's content is
+          // already in HEAD; this retires the duplicate entry. Gate it like the
+          // other call sites: if the user's autostash or append restore is still
+          // pending, applying an extract that a previous transaction left behind
+          // would layer a second restore onto a half-restored index. The next
+          // recovery pass retries once the earlier records have settled.
+          if (!this.getPendingStash(this.root!) && !this.getPendingAppend(this.root!)) {
+            await this.recoverPendingExtract(cwd!, this.root!);
+          }
           toast("info", "已 Abort 变基并请求恢复变基前历史。", 5000);
           await this.refresh();
           break;
@@ -1423,6 +1508,14 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       errorDiagnostic(m.type, `失败 ${message}`, e);
       if (m.type === "apply") {
         this.compose.post({ type: "applyFailed", message });
+      } else if (
+        m.type === "generate"
+        && this.compose.acceptsActiveSession(m.sessionId, m.revision)
+      ) {
+        // Generation can fail before the request starts (a paused rebase, an
+        // unknown target). The page is already showing "生成中…" and disables
+        // 应用, so it needs a terminal event even when no AbortController ran.
+        this.compose.post({ type: "genError", message });
       }
       toast("error", message);
       await this.refresh();
@@ -1582,6 +1675,51 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     const result = await runGit(["rebase", "--skip"], { cwd });
     if (result.code !== 0) throw new Error(result.stderr || result.stdout || "Skip 失败。");
     toast("info", "已 Skip 冲突 commit；其 patch 已丢弃。 ");
+    // Skipping the last conflicted commit can end the rebase. In that case this
+    // is the same terminal transition as Continue, so it must run the same
+    // recovery: the user's autostash first, then a pending append/extract, then
+    // complete or retire the Undo checkpoint. Leaving those to the background
+    // poll would strand the undo record (and an extract snapshot) with no rebase
+    // left to finish.
+    if (!(await isRebaseInProgress(cwd))) {
+      await this.finishRebaseEndedBySkip(cwd);
+    }
+  }
+
+  /** Post-rebase bookkeeping when `git rebase --skip` ended the replay. */
+  private async finishRebaseEndedBySkip(cwd: string): Promise<void> {
+    // Publish the unpaused state before recovery and the lock audit, for the
+    // same reason as Continue: those writes used to leave the panel "paused".
+    await this.tryRefreshReadOnly("skip");
+    await this.recoverPendingStash(cwd, this.root!);
+    const appendRestored = await this.restorePendingAppend(cwd, this.root!);
+    // Layer the extract only after the user's own autostash and any earlier
+    // append have settled; otherwise two restores would fight over one index.
+    // Do not return early when the append is still pending: the rebase has
+    // ended, so Abort is no longer available, and skipping the bookkeeping
+    // below would leave the Undo checkpoint pending forever.
+    if (appendRestored && !this.getPendingStash(this.root!)) {
+      await this.recoverPendingExtract(cwd, this.root!);
+    }
+    const pending = this.pendingRewrite;
+    if (!pending) {
+      return;
+    }
+    this.pendingRewrite = undefined;
+    const newTip = await this.headTip(cwd);
+    if (pending.oldTip !== newTip) {
+      await this.reportRewrite(
+        cwd,
+        pending.operation,
+        pending.oldTip,
+        pending.affectedCount,
+        pending.undoRecord,
+        pending.base
+      );
+    } else {
+      if (pending.undoRecord) await this.undo.mark(pending.undoRecord, "aborted");
+      this.log("rebase", `${pending.operation} 未改变 HEAD；未报告历史改写。`);
+    }
   }
 
   private async undoLatest(cwd: string, requestedId?: unknown): Promise<void> {
@@ -1609,9 +1747,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       toast("warn", "Undo 记录属于另一个仓库，不能在当前仓库撤销。 ");
       return;
     }
+    const extractedContent = record.operation === "代码回退至工作区" || record.operation === "代码回退至暂存区";
     const safe = undoPreflight({
       rebaseInProgress: inProgress, currentBranch: branch, expectedBranch: record.branch,
-      head, expectedAfterTip: record.afterTip, dirty, refExists: ref.code === 0,
+      head, expectedAfterTip: record.afterTip, dirty, refExists: ref.code === 0, extractedContent,
     });
     if (!safe.ok) {
       toast("warn", safe.reason!);
@@ -1772,15 +1911,102 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private getPendingExtract(root: string): PendingExtract | undefined {
+    return this.ctx.workspaceState.get<Record<string, PendingExtract>>(
+      PENDING_EXTRACT_KEY,
+      {}
+    )[root];
+  }
+
   /**
-   * Reconciles both persisted recovery records with authoritative Git state.
+   * Completes a pre-stash intent record by finding the stash it labelled.
    *
-   * Runs single-flight per record: a poll, a workspace event and a read action
-   * may all call this while one recovery is in flight, so the second caller
-   * awaits the same promise instead of queueing a second Git write. Nothing here
-   * trusts the persisted flag alone — the stash list, the index/worktree content
-   * and the `targetHash` ancestry decide what is actually true.
+   * `git stash push` and `workspaceState.update` cannot be one atomic write. If
+   * the process dies between them, the record has an empty sha but the stash is
+   * already in the reflog under the exact label written first. Adopt that entry
+   * instead of leaving both an orphan stash and a stuck record.
+   *
+   * A readable stash list with no matching label means the stash was never
+   * created; the reset content is still in the worktree/index and the paused
+   * rebase owns the next decision, so the empty intent can be cleared. An
+   * unreadable list is not evidence of absence: keep the record and let the
+   * reconcile guard report it as pending.
    */
+  private async adoptPendingExtract(
+    cwd: string,
+    root: string
+  ): Promise<PendingExtract | undefined> {
+    const pending = this.getPendingExtract(root);
+    if (!pending || pending.changeStash) return pending;
+    if (!pending.label) {
+      await this.clearPendingExtract(root);
+      return undefined;
+    }
+    // `%s` is the stash commit subject (`On <branch>: <message>`), while the
+    // label persisted here is only the message. Accept both exact and suffix
+    // forms; the suffix is specific enough because the label carries the target
+    // sha and a per-attempt token.
+    const matchesLabel = (subject: string): boolean =>
+      subject === pending.label || subject.endsWith(`: ${pending.label}`);
+    const read = await readStashList(cwd);
+    if (read.state === "unreadable") {
+      // The reflog is corrupt, but `refs/stash` may still name the commit. Read
+      // its subject directly instead of treating an empty `stash list` as
+      // "there is no stash": clearing here is how the only recovery record was
+      // lost while the content still existed under refs/stash.
+      const ref = await runGit(["log", "-1", "--format=%H%x1f%s", "refs/stash"], { cwd });
+      if (ref.code === 0) {
+        const [sha, ...subjectParts] = ref.stdout.trim().split("\x1f");
+        const subject = subjectParts.join("\x1f");
+        if (sha && subject && matchesLabel(subject)) {
+          const next: PendingExtract = { ...pending, changeStash: sha };
+          await this.setPendingExtract(root, next);
+          return next;
+        }
+      }
+      return pending;
+    }
+    if (read.state === "empty") {
+      // A readable, genuinely empty stack is the only evidence that the stash
+      // was never created; the reset content is still in the worktree/index.
+      await this.clearPendingExtract(root);
+      return undefined;
+    }
+    const list = await runGit(["stash", "list", "--format=%H%x1f%s"], { cwd });
+    if (list.code !== 0 || !list.stdout.trim()) return pending;
+    const match = list.stdout
+      .split(/\r?\n/)
+      .map((line) => line.split("\x1f"))
+      .find((parts) => parts.length >= 2 && matchesLabel(parts.slice(1).join("\x1f")));
+    if (!match) {
+      await this.clearPendingExtract(root);
+      return undefined;
+    }
+    const next: PendingExtract = { ...pending, changeStash: match[0] };
+    await this.setPendingExtract(root, next);
+    return next;
+  }
+
+  private async setPendingExtract(root: string, pending: PendingExtract): Promise<void> {
+    const map = this.ctx.workspaceState.get<Record<string, PendingExtract>>(
+      PENDING_EXTRACT_KEY,
+      {}
+    );
+    map[root] = pending;
+    await this.ctx.workspaceState.update(PENDING_EXTRACT_KEY, map);
+  }
+
+  private async clearPendingExtract(root: string): Promise<void> {
+    const map = this.ctx.workspaceState.get<Record<string, PendingExtract>>(
+      PENDING_EXTRACT_KEY,
+      {}
+    );
+    if (map[root]) {
+      delete map[root];
+      await this.ctx.workspaceState.update(PENDING_EXTRACT_KEY, map);
+    }
+  }
+
   /**
    * Starts a recovery pass without blocking the render path. Overlapping calls
    * share one promise, and a pass that keeps ending in `pending` is retried with
@@ -1800,7 +2026,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       })
       .finally(() => {
         this.recoveryPass = undefined;
-        if (this.getPendingStash(root) || this.getPendingAppend(root)) {
+        if (this.getPendingStash(root) || this.getPendingAppend(root) || this.getPendingExtract(root)) {
           this.recoveryFailures += 1;
           const delay = Math.min(30_000, 1_500 * 2 ** Math.min(this.recoveryFailures, 4));
           this.recoveryNotBefore = Date.now() + delay;
@@ -1813,17 +2039,42 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     return pass;
   }
 
+  /**
+   * Reconciles the persisted recovery records with authoritative Git state.
+   *
+   * Runs single-flight per record: a poll, a workspace event and a read action
+   * may all call this while one recovery is in flight, so the second caller
+   * awaits the same promise instead of queueing a second Git write. Nothing here
+   * trusts the persisted flag alone — the stash list, the index/worktree content
+   * and the `targetHash` ancestry decide what is actually true.
+   */
   private async reconcilePendingState(root: string): Promise<void> {
-    const { stash, append } = await runPendingRecovery(this.recovery, {
+    const { stash, append, extract } = await runPendingRecovery(this.recovery, {
       pendingStash: () => this.getPendingStash(root),
       pendingAppend: () => this.getPendingAppend(root),
+      pendingExtract: () => this.getPendingExtract(root),
       reconcileStash: (sha) => reconcilePendingStash(root, sha),
       reconcileAppend: (record) => reconcilePendingAppend(root, record),
+      // Adoption belongs inside the locked pass, not only in the terminal
+      // Continue/Abort/Skip paths: a refresh after a crash must claim the
+      // labelled stash and write its sha before the banner is rendered.
+      reconcileExtract: async (record) => {
+        const adopted = record.changeStash
+          ? record
+          : await this.adoptPendingExtract(root, root);
+        if (!adopted) {
+          return { kind: "resolved", detail: "回退快照意图没有对应的 stash，内容仍在工作区/暂存区" };
+        }
+        return reconcilePendingExtract(root, adopted);
+      },
       settleStash: async (outcome) => {
         await this.applyPendingOutcome(root, outcome, "autostash", async () => this.clearPendingStash(root));
       },
       settleAppend: async (outcome) => {
         await this.applyPendingOutcome(root, outcome, "append", async () => this.clearPendingAppend(root));
+      },
+      settleExtract: async (outcome) => {
+        await this.applyPendingOutcome(root, outcome, "extract", async () => this.clearPendingExtract(root));
       },
       // Recovery writes the index and worktree, so it must own the same lock a
       // user-initiated mutation would. Acquisition is non-blocking: a busy lock
@@ -1836,8 +2087,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     if (append) {
       this.log("recovery", `append ${describeOutcome(append)}`);
     }
+    if (extract) {
+      this.log("recovery", `extract ${describeOutcome(extract)}`);
+    }
 
-    if (!this.getPendingStash(root) && !this.getPendingAppend(root)) {
+    if (!this.getPendingStash(root) && !this.getPendingAppend(root) && !this.getPendingExtract(root)) {
       this.pendingWarnings = clearPendingWarnings(this.pendingWarnings);
       this.recoveryNotice = currentBannerText(this.pendingWarnings);
     }
@@ -1889,7 +2143,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   private async applyPendingOutcome(
     root: string,
     outcome: PendingReconcile,
-    kind: "autostash" | "append",
+    kind: "autostash" | "append" | "extract",
     clear: () => Promise<void>
   ): Promise<string | undefined> {
     if (outcome.kind === "none") {
@@ -1913,9 +2167,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       if (observed.shouldNotify) {
         const label = name ?? `sha ${outcome.stashSha.slice(0, 7)}`;
         const first = recoveryCommands(name, outcome.stashSha, outcome.presence)[0];
+        const noun = kind === "append" ? "追加" : kind === "extract" ? "代码回退" : "自动 stash";
+        const saved = kind === "extract" ? "回退内容" : "原始改动";
         toast(
           "warn",
-          `未完成的${kind === "append" ? "追加" : "自动 stash"}恢复：原始改动仍保存在 ${label}（sha ${outcome.stashSha.slice(0, 7)}）。${outcome.reason}。可手动执行 “${first.command}” 恢复；内容被确认回到工作区之前，插件不会删除它自己的这个条目。`
+          `未完成的${noun}恢复：${saved}仍保存在 ${label}（sha ${outcome.stashSha.slice(0, 7)}）。${outcome.reason}。可手动执行 “${first.command}” 恢复；内容被确认回到工作区之前，插件不会删除它自己的这个条目。`
         );
       }
       return this.recoveryNotice;
@@ -1932,7 +2188,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       );
     }
     await clear();
-    if (!this.getPendingStash(root) && !this.getPendingAppend(root)) {
+    if (
+      !this.getPendingStash(root)
+      && !this.getPendingAppend(root)
+      && !this.getPendingExtract(root)
+    ) {
       this.pendingWarnings = clearPendingWarnings(this.pendingWarnings);
       this.recoveryNotice = currentBannerText(this.pendingWarnings);
     }
@@ -1949,7 +2209,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * a notice about something already handled.
    */
   private pendingWarningText(
-    kind: "autostash" | "append",
+    kind: "autostash" | "append" | "extract",
     name: string | undefined,
     outcome: Extract<PendingReconcile, { kind: "pending" }>
   ): string {
@@ -1960,7 +2220,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       : `sha ${outcome.stashSha.slice(0, 7)}（当前无法解析 stash@{n}，请先执行 git stash list 并用 sha 或当前槽位恢复）`;
     const headline = kind === "append"
       ? `追加事务未完成：原始改动仍保存在 ${label}。${outcome.reason}。`
-      : `自动 stash 尚未恢复：改动仍保存在 ${label}。${outcome.reason}。`;
+      : kind === "extract"
+        ? `代码回退尚未完成：回退内容仍保存在 ${label}。${outcome.reason}。`
+        : `自动 stash 尚未恢复：改动仍保存在 ${label}。${outcome.reason}。`;
     return `${headline}可手动执行：${steps.map((step) => `${step.label} → ${step.command}`).join("；")}。内容被确认回到工作区之前，插件不会删除它自己的这个条目。`;
   }
 
@@ -1990,6 +2252,47 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * Applies (or, after an abort, retires) the snapshot captured by a
+   * revert-to-worktree/index operation.
+   *
+   * `reconcilePendingExtract` decides from Git state whether the selected
+   * commit is back in HEAD (aborted: the snapshot is redundant) or permanently
+   * dropped (completed: apply it). It is apply-only and keeps the entry until
+   * the content is positively verified, so a conflict leaves both the user's
+   * changes and this snapshot recoverable.
+   *
+   * Returns `"pending"` while the record is still waiting, `"unknown"` when the
+   * snapshot disappeared without the content being found (the user may have
+   * popped, applied or dropped it by hand), and otherwise how the content was
+   * confirmed. Callers must not translate every non-pending outcome into
+   * "content is back": `reconcilePendingStash` also resolves a vanished entry
+   * whose content was never seen.
+   */
+  private async recoverPendingExtract(
+    cwd: string,
+    root: string
+  ): Promise<"restored" | "present" | "unknown" | "pending"> {
+    const pending = await this.adoptPendingExtract(cwd, root);
+    if (!pending) {
+      return "present";
+    }
+    const outcome = await reconcilePendingExtract(cwd, pending);
+    const summary = await this.applyPendingOutcome(root, outcome, "extract", async () =>
+      this.clearPendingExtract(root)
+    );
+    if (summary && outcome.kind !== "restored") {
+      this.log("recovery", `extract 保持待恢复：${summary}`);
+    }
+    if (outcome.kind === "pending") {
+      return "pending";
+    }
+    if (outcome.kind === "resolved") {
+      return outcome.contentConfirmed === false ? "unknown" : "present";
+    }
+    return "restored";
+  }
+
+  /**
    * Tells the user, once, that recovery finished — and, when one of the
    * extension's own entries had to stay, why.
    *
@@ -2009,15 +2312,17 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * warning and banner, and re-announcing it would resurrect a dismissed banner.
    */
   private announceSettled(
-    kind: "autostash" | "append",
+    kind: "autostash" | "append" | "extract",
     outcome: Extract<PendingReconcile, { kind: "restored" | "resolved" }>
   ): void {
     if (outcome.kind !== "restored" && outcome.kind !== "resolved") {
       return;
     }
-    const name0 = kind === "append" ? "追加快照" : "自动 stash";
+    const name0 = kind === "append" ? "追加快照" : kind === "extract" ? "代码回退快照" : "自动 stash";
     const removals = outcome.stashRemoved ?? [];
-    const state = outcome.kind === "restored" ? "已完成" : "已确认内容已回到工作区";
+    // `resolved` covers both "content is back in the worktree" and an aborted
+    // extract whose content is in HEAD. Name the confirmation, not a location.
+    const state = outcome.kind === "restored" ? "已完成" : "已确认";
     const settled = `${name0}恢复${state}`;
 
     // Classification is by `kind`, a field the Git module sets at the moment it
@@ -2541,6 +2846,26 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       // "已完成" notification for the same event would only be noise.
       return true;
     }
+    // A rewrite can finish while the extracted content is still only in a
+    // stash (an unreadable list, a failed apply, or an adoption that has not
+    // completed). The history event is real, but calling the whole operation
+    // "已完成" here would contradict the recovery banner and the user's empty
+    // worktree. Report the rewrite and the unresolved content in one warning.
+    const pendingExtract = this.root ? this.getPendingExtract(this.root) : undefined;
+    if (pendingExtract) {
+      const saved = pendingExtract.changeStash
+        ? `sha ${pendingExtract.changeStash.slice(0, 7)}`
+        : "尚未认领的 stash 条目（stash 列表不可读或 sha 尚未写入）";
+      this.log(
+        "recovery",
+        `改写已结束但代码回退内容仍待恢复：${saved} label=${pendingExtract.label ?? "(none)"}`
+      );
+      void vscode.window.showWarningMessage(
+        `${operation} 已经改写历史，但回退内容尚未恢复：仍保存在 ${saved}。`
+          + `请按视图横幅中的恢复步骤处理后，再确认工作区内容；插件不会删除该条目。`
+      );
+      return true;
+    }
     // INVARIANT: a non-modal notification's promise settles only when the user
     // dismisses it, so it must never be awaited while the mutation lock is held.
     // A user who ignores the notification would otherwise wedge every later
@@ -2908,6 +3233,368 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /**
+   * Takes one commit out of history while keeping its content in the worktree
+   * (unstaged, with untracked files restored untracked) or in the index
+   * (staged). Later commits are replayed, so their hashes change; the branch is
+   * never reset to the target and no later commit is discarded.
+   *
+   * Git has no single command for this. The sequence is:
+   *
+   *   1. interactive rebase with the target marked `edit`, stopping there;
+   *   2. `git reset --soft HEAD^` (index mode) or `--mixed HEAD^` (worktree
+   *      mode) so the index/worktree hold exactly the target's own change,
+   *      relative to its replayed predecessor;
+   *   3. stash that change (including untracked files) and persist its sha;
+   *   4. `git rebase --skip`, which drops the target and replays its
+   *      descendants; Git may pause on a replay conflict;
+   *   5. after the rebase ends, apply the saved snapshot. `stash apply --index`
+   *      reproduces the staged/unstaged split encoded in the snapshot and keeps
+   *      the recovery entry until the content is verified.
+   *
+   * `HEAD^` (the replayed predecessor) is deliberately not the rebase base: the
+   * base would also pull in changes from every replayed commit between the base
+   * and the target. A root target has no `HEAD^`; its correct base is the empty
+   * internal commit Git records in `rebase-merge/onto`. Removing the sole root
+   * commit therefore leaves an empty root commit, exactly as `git rebase -i
+   * --root` with that commit dropped does. Empty targets capture no snapshot
+   * and are simply removed.
+   */
+  private async revertCommitTo(
+    cwd: string,
+    hash: string,
+    mode: "worktree" | "index"
+  ): Promise<void> {
+    const root = this.root!;
+    const commit = this.commits.find((item) => item.hash === hash);
+    if (!commit) {
+      throw new Error("找不到目标 commit，请刷新后重试。");
+    }
+    const action = mode === "index" ? "代码回退至暂存区" : "代码回退至工作区";
+    const where = mode === "index" ? "暂存区" : "工作区";
+
+    const patch = await this.locks.computePatchId(cwd, hash);
+    if (this.locks.isLocked(root, hash, patch)) {
+      toast("warn", "目标 commit 已锁定。请先解除锁定，再执行代码回退。");
+      return;
+    }
+    // The interactive todo cannot represent a merge commit as a `pick`: Git
+    // omits merges from the todo, so the stop at the target would never happen.
+    // Refuse explicitly instead of failing halfway through a rewrite.
+    const parentProbe = await runGit(
+      withPositionals(["rev-list", "--parents", "-n", "1"], [hash]),
+      { cwd }
+    );
+    if (parentProbe.code === 0 && parentProbe.stdout.trim().split(/\s+/).length > 2) {
+      toast("warn", "目标 commit 是 merge commit；当前不支持代码回退，请先线性化这段历史。");
+      return;
+    }
+
+    // Rewriting a commit that is already on upstream has the same hazard as a
+    // drop or append: the later push must be a deliberate force-with-lease.
+    const oldTip = await this.headTip(cwd);
+    if (!oldTip) {
+      throw new Error("无法读取当前 HEAD，已取消代码回退。");
+    }
+    const upstream = await runGit(
+      ["rev-parse", "--verify", "--quiet", "@{upstream}"],
+      { cwd }
+    );
+    const [targetPushed, tipPushed] = upstream.code === 0
+      ? await Promise.all([
+          isAncestor(cwd, hash, "@{upstream}"),
+          isAncestor(cwd, oldTip, "@{upstream}"),
+        ])
+      : [false, false];
+    const alreadyPushed = targetPushed || tipPushed;
+    const pushedWarning = alreadyPushed
+      ? "该历史已推送到 upstream；完成后需要使用 --force-with-lease 更新远端。"
+      : "";
+    const snapshotRevision = this.canonicalRevision;
+    // Start the rebase at the target, not at the oldest rendered commit. The
+    // target's ancestors must stay byte-identical; replaying them would rewrite
+    // hashes that the user never asked to touch.
+    const planned = this.itemsWith((h) => (h === hash ? "edit" : undefined));
+    const targetIndex = planned.findIndex((item) => item.hash === hash);
+    if (targetIndex < 0) {
+      throw new Error("目标 commit 不在当前列表中，已取消代码回退。");
+    }
+    const items = planned.slice(targetIndex);
+    const descendants = items.length - 1;
+    // A descendant merge cannot be represented as a `pick` either: Git rejects
+    // `pick <merge>` and leaves a paused rebase the user must Abort. Refuse
+    // before the autostash / confirmation instead of discovering this after the
+    // rewrite has started.
+    if (descendants > 0) {
+      const range = await runGit(
+        ["rev-list", "--parents", `${hash}..${items[items.length - 1].hash}`],
+        { cwd }
+      );
+      if (range.code !== 0) {
+        throw new Error("无法检查后续 commit 是否包含 merge commit，已取消代码回退。");
+      }
+      const descendantMerge = range.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim().split(/\s+/))
+        .find((parts) => parts.length > 2);
+      if (descendantMerge) {
+        toast(
+          "warn",
+          `目标之后的 commit 范围内包含 merge commit（${descendantMerge[0].slice(0, 7)}）；当前不支持代码回退，请先线性化这段历史。`
+        );
+        return;
+      }
+    }
+    const confirm = await vscode.window.showWarningMessage(
+      `将 ${commit.shortHash} “${commit.subject}” 从历史中移出，内容回退到${where}？`
+        + (descendants > 0
+          ? "该 commit 之后的 commit 会被重放，hash 会变化；不会丢弃它们。"
+          : "该 commit 是当前 tip，没有后续 commit 需要重放。")
+        + pushedWarning,
+      { modal: true },
+      ...(alreadyPushed ? ["取消", "我已推送同内容，仍要改写"] : ["回退"])
+    );
+    if (!alreadyPushed && confirm !== "回退") {
+      return;
+    }
+    if (alreadyPushed && confirm !== "我已推送同内容，仍要改写") {
+      return;
+    }
+    if (this.canonicalRevision !== snapshotRevision || !this.isCurrentCommitHash(hash)) {
+      toast("warn", "commit 列表已变化；未执行代码回退，请刷新后重试。");
+      return;
+    }
+
+    // Resolve everything read-only before the autostash: a failure here must not
+    // leave the user's captured changes waiting for a background recovery pass.
+    const onto = await resolveBase(cwd, hash);
+    const branch = await currentBranch(cwd);
+    const prep = await this.prepareCleanTree(cwd, root);
+    if (!prep.proceed) {
+      return;
+    }
+    const beforeTip = await this.headTip(cwd);
+    if (!beforeTip) {
+      // The autostash above belongs to this attempt; restore it now instead of
+      // waiting for the 1.5 s poll to notice the pending record.
+      await this.recoverPendingStash(cwd, root);
+      throw new Error("无法读取 rewrite 前的 HEAD，已取消代码回退。");
+    }
+    if (this.canonicalRevision !== snapshotRevision || !this.isCurrentCommitHash(hash)) {
+      // The autostash above belongs to this attempt; restore it now instead of
+      // waiting for the 1.5 s poll to notice the pending record.
+      await this.recoverPendingStash(cwd, root);
+      toast("warn", "commit 列表已变化；未执行代码回退，请刷新后重试。");
+      return;
+    }
+    const undoRecord = await this.undo.start(cwd, {
+      operation: action,
+      beforeTip,
+      branch,
+      repository: root,
+      affectedHashes: items.map((item) => item.hash),
+      affectedSteps: items.length,
+    });
+
+    let changeStash: string | undefined;
+    let extractState: "restored" | "present" | "unknown" | "pending" = "restored";
+    let extractName: string | undefined;
+    try {
+      const outcome = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.SourceControl,
+          title: `${action}中…`,
+          cancellable: false,
+        },
+        () => executeRebase(cwd, { items, onto })
+      );
+      if (!outcome.ok && !outcome.stopped) {
+        throw new Error(outcome.message || "变基失败，未执行代码回退。");
+      }
+      if (!outcome.stopped) {
+        throw new Error("未能在目标 commit 停靠，已取消代码回退。");
+      }
+      // From here the rebase is paused at the target. Persist the rewrite
+      // context so Abort can retire the Undo record and the pending extract
+      // record can be recovered after a reload.
+      this.pendingRewrite = {
+        operation: action,
+        oldTip: beforeTip,
+        affectedCount: items.length,
+        base: onto,
+        undoRecord,
+      };
+      const stoppedAt = await rebaseStoppedSha(cwd);
+      if (stoppedAt !== hash) {
+        throw new Error("目标 commit 未停靠，已取消代码回退；请 Abort 恢复原历史。");
+      }
+      const head = await this.headTip(cwd);
+      if (head !== hash) {
+        throw new Error("edit 停靠点的 HEAD 不是目标 commit，已取消代码回退；请 Abort。");
+      }
+
+      const parent = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^"], { cwd });
+      const fromParent = parent.code === 0 && parent.stdout.trim()
+        ? parent.stdout.trim()
+        : undefined;
+      const resetTarget = fromParent ?? (await rebaseOntoHash(cwd));
+      if (!resetTarget) {
+        throw new Error("无法确定目标 commit 的前驱，已取消代码回退；请 Abort。");
+      }
+      // --soft keeps the target's tree in the index (staged); --mixed moves the
+      // index back to the predecessor while leaving the target's tree on disk
+      // (unstaged/untracked). Both leave HEAD at the predecessor.
+      const reset = await runGit(
+        ["reset", mode === "index" ? "--soft" : "--mixed", resetTarget],
+        { cwd }
+      );
+      if (reset.code !== 0) {
+        throw new Error(reset.stderr || reset.stdout || "无法把目标 commit 的内容移出 HEAD；请 Abort。");
+      }
+
+      // Persist an intent before creating the stash: `stash push` and the
+      // workspace-state write cannot be atomic, and a crash in that gap must
+      // not leave an unowned stash. The label is unique and is adopted by
+      // `adoptPendingExtract` on the next startup.
+      const extractLabel = `git-rebase-visual extract ${hash.slice(0, 12)} ${Date.now().toString(36)}`;
+      await this.setPendingExtract(root, { changeStash: "", targetHash: hash, label: extractLabel });
+      changeStash = await stashPush(cwd, extractLabel);
+      if (!changeStash && (await isDirty(cwd))) {
+        // The reset produced content, so a missing stash is a failure, not an
+        // empty commit. Do not run --skip with that content still dirty.
+        await this.clearPendingExtract(root);
+        throw new Error("无法保存要回退的改动（stash 创建失败）；内容仍在工作区，请 Abort 恢复原历史。");
+      }
+      if (changeStash) {
+        await this.setPendingExtract(root, { changeStash, targetHash: hash, label: extractLabel });
+      } else {
+        await this.clearPendingExtract(root);
+      }
+
+      const skip = await runGit(["rebase", "--skip"], { cwd });
+      const paused = await isRebaseInProgress(cwd);
+      if (paused) {
+        // The target was skipped; replaying a later commit conflicted. Keep the
+        // snapshot and the pending rewrite: Continue finishes the replay, Abort
+        // restores the original history.
+        const conflicts = await conflictedFiles(cwd);
+        extractName = changeStash ? await this.stashNameBySha(cwd, changeStash) : undefined;
+        const hint = conflicts.length ? `冲突文件：${conflicts.join("、")}。` : "";
+        toast(
+          "warn",
+          `目标 commit ${commit.shortHash} 已从本次重放的提交列表中移除，但重放后续 commit 时发生冲突。`
+            + (changeStash
+              ? `回退内容保存在 ${extractName}（sha ${changeStash.slice(0, 7)}），会在变基结束后恢复。`
+              : "")
+            + `请解决冲突后 Continue，或 Abort 恢复原历史。${hint}`,
+          6000
+        );
+        for (const file of conflicts) {
+          void vscode.workspace.openTextDocument(vscode.Uri.file(path.join(cwd, file))).then(
+            (document) => vscode.window.showTextDocument(document),
+            () => undefined
+          );
+        }
+        return;
+      }
+      if (skip.code !== 0) {
+        throw new Error(skip.stderr || skip.stdout || "git rebase --skip 失败。");
+      }
+
+      // Restore the user's own pre-existing changes first, then the extracted
+      // content on top. `stash apply --index` reproduces each snapshot's
+      // staged/unstaged split, so unrelated changes in either combine. If the
+      // user's restore is still pending, leave the extract entry for the next
+      // recovery pass instead of stacking two restores into one index.
+      await this.recoverPendingStash(cwd, root);
+      if (!this.getPendingStash(root)) {
+        extractState = await this.recoverPendingExtract(cwd, root);
+      } else {
+        extractState = "pending";
+      }
+      if (changeStash) {
+        extractName = await this.stashNameBySha(cwd, changeStash);
+      }
+
+      const pending = this.pendingRewrite;
+      this.pendingRewrite = undefined;
+      if (pending) {
+        const warned = await this.reportRewrite(
+          cwd,
+          pending.operation,
+          pending.oldTip,
+          pending.affectedCount,
+          pending.undoRecord,
+          pending.base
+        );
+        if (warned) {
+          return;
+        }
+      }
+      const newTip = await this.headTip(cwd);
+      const content = !changeStash
+        ? "该 commit 没有文件改动，内容无需恢复"
+        : extractState === "restored"
+          ? `内容已回退到${where}`
+          : extractState === "present"
+            ? `内容已在${where}（快照已移除）`
+            : extractState === "unknown"
+              ? `回退快照已不在列表中，无法确认内容是否已回到${where}，请检查工作区`
+              : `内容暂时保存在 ${extractName ?? `sha ${changeStash.slice(0, 7)}`}（尚未能自动恢复，插件会保留它并继续提示）`;
+      const lineage = `原 commit ${commit.shortHash} 已不在分支历史中`
+        + (descendants > 0
+          ? `，${descendants} 个后续 commit 已重放且 hash 已变化${newTip ? `，当前 tip 为 ${newTip.slice(0, 10)}` : ""}`
+          : "，没有后续 commit 需要重放");
+      // A sole root cannot be removed without Git keeping an empty root commit
+      // in its place. Say so instead of letting an empty entry appear silently.
+      const rootPlaceholder = !fromParent && descendants === 0
+        ? "；目标原本是唯一 root commit，移除后历史中会保留一个空的 root commit 作为占位"
+        : "";
+      toast("info", `已将 ${commit.shortHash} “${commit.subject}” 从历史中移出；${content}；${lineage}${rootPlaceholder}。`, 6000);
+    } catch (e) {
+      // Never leave an undo checkpoint pending on a path that did not complete.
+      // If a rebase is still paused, Abort is the documented recovery; the
+      // pending rewrite lets that Abort retire the checkpoint. If the rebase
+      // ended and HEAD did not move, the transaction never rewrote history, so
+      // the checkpoint is aborted and any captured snapshot is redundant.
+      const inProgress = await isRebaseInProgress(cwd);
+      if (!inProgress) {
+        const newTip = await this.headTip(cwd);
+        if (newTip === beforeTip) {
+          if (undoRecord) await this.undo.mark(undoRecord, "aborted");
+          this.pendingRewrite = undefined;
+        } else if (this.pendingRewrite) {
+          const pending = this.pendingRewrite;
+          this.pendingRewrite = undefined;
+          try {
+            await this.reportRewrite(
+              cwd,
+              pending.operation,
+              pending.oldTip,
+              pending.affectedCount,
+              pending.undoRecord,
+              pending.base
+            );
+          } catch {
+            // The original failure is the error the caller must see; the report
+            // already logs what it could. The snapshot remains recoverable.
+          }
+        }
+        await this.recoverPendingStash(cwd, root);
+        // Same ordering rule as every other call site: do not layer the extract
+        // on an autostash/append restore that is still pending.
+        if (!this.getPendingStash(root) && !this.getPendingAppend(root)) {
+          await this.recoverPendingExtract(cwd, root);
+        }
+      }
+      throw e;
+    } finally {
+      if (!(await isRebaseInProgress(cwd))) {
+        await this.refresh();
+      }
+    }
+  }
+
   private composeRevision(target: string): number {
     let revision = this.composeTargetRevisions.get(target);
     if (revision === undefined) {
@@ -3022,11 +3709,21 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     revision?: unknown
   ): Promise<void> {
     if (!isLlmConfigured()) {
-      toast("error", "请先配置 LLM。");
+      // The page has already switched into its "生成中…" state; without a
+      // terminal event every later click stays disabled. Gate it like the other
+      // terminal messages so a reopened panel is not reset by a stale error (or
+      // shown a warning about a request it did not make).
+      if (this.compose.acceptsActiveSession(sessionId, revision)) {
+        toast("error", "请先配置 LLM。");
+        this.compose.post({ type: "genError", message: "请先配置 LLM。" });
+      }
       return;
     }
     if (!this.compose.acceptsActiveSession(sessionId, revision)) {
-      this.compose.post({ type: "genError", message: "Compose 会话已过期；未发送 AI 请求，请重新打开草稿。" });
+      // The asker's page is no longer on screen. Posting the error would inject
+      // it into whichever session is active now, resetting that page's busy
+      // state; the request is simply dropped.
+      this.log("generate", "过期会话的生成请求已丢弃。");
       return;
     }
     if (!["commit", "staged", "working"].includes(mode) || (mode === "commit" && !hash)) {
@@ -3092,8 +3789,13 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
                 ? await getStagedDiff(cwd)
                 : await getWorkingDiff(cwd);
             if (!diff.trim()) {
-              toast("warn", "没有可用于生成的改动。");
-              this.compose.post({ type: "genCancelled" });
+              // The diff can resolve after the user switched targets; only the
+              // page that asked may be told to leave its busy state, and only
+              // that user should see the warning.
+              if (this.compose.acceptsActiveSession(sessionId, revision)) {
+                toast("warn", "没有可用于生成的改动。");
+                this.compose.post({ type: "genCancelled" });
+              }
               return;
             }
             text = await generateFromDiff(diff, getLlmConfig(), opts, onDelta, requestOptions);
@@ -3102,6 +3804,12 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
             this.compose.post({ type: "genResult", text: text || "" });
           }
         } catch (e: any) {
+          // Gate terminal events like `genDelta`/`genResult`: a cancelled
+          // request can reject after the user reopened the same target, and the
+          // fresh page must not receive a stale cancel that clears its draft.
+          if (!this.compose.acceptsActiveSession(sessionId, revision)) {
+            return;
+          }
           if (ctrl.signal.aborted) {
             // User cancelled — reset the panel's generate button.
             this.compose.post({ type: "genCancelled" });

@@ -25,6 +25,10 @@ test("private undo ref restores a completed rewrite with reset --keep", async (t
 test("undo preflight rejects dirty tree, changed HEAD, rebase, branch, and missing ref", () => {
   const base = { rebaseInProgress: false, currentBranch: "main", expectedBranch: "main", head: "after", expectedAfterTip: "after", dirty: false, refExists: true };
   assert.equal(undoPreflight({ ...base, dirty: true }).ok, false);
+  const extracted = undoPreflight({ ...base, dirty: true, extractedContent: true });
+  assert.equal(extracted.ok, false);
+  assert.match(extracted.reason ?? "", /刚回退出的 commit 内容/, "a dirty tree caused by the extract gets a specific explanation");
+  assert.doesNotMatch(extracted.reason ?? "", /^工作区或暂存区有改动/, "the generic dirty-tree hint is not reused for extracted content");
   assert.equal(undoPreflight({ ...base, head: "other" }).ok, false);
   assert.equal(undoPreflight({ ...base, rebaseInProgress: true }).ok, false);
   assert.equal(undoPreflight({ ...base, currentBranch: "other" }).ok, false);

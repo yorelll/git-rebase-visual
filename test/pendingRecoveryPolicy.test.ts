@@ -229,3 +229,107 @@ test("a task that throws synchronously does not poison its single-flight key", a
   assert.equal(coordinator.size, 0, "the slot is released even when the throw is synchronous");
   assert.equal(await coordinator.run(key, async () => "recovered"), "recovered");
 });
+
+test("the extract pass waits while either earlier recovery record is still pending", async () => {
+  // The extract snapshot is the selected commit's content layered on top of the
+  // user's own autostash. Applying it while either earlier record is still
+  // pending would stack two restores in one index, so it must wait for both.
+  type Outcome = { kind: "none" | "restored" | "pending" };
+  const coordinator = new RecoveryCoordinator();
+  const calls: string[] = [];
+  let stash: string | undefined = "autostash-sha";
+  let append: { changeStash: string } | undefined = { changeStash: "append-sha" };
+  const extract = { changeStash: "extract-sha", targetHash: "target-sha" };
+  const hooks = {
+    pendingStash: () => stash,
+    pendingAppend: () => append,
+    pendingExtract: () => extract,
+    reconcileStash: async (): Promise<Outcome> => {
+      calls.push("stash");
+      return { kind: "pending" };
+    },
+    reconcileAppend: async (): Promise<Outcome> => {
+      calls.push("append");
+      return { kind: "pending" };
+    },
+    reconcileExtract: async (): Promise<Outcome> => {
+      calls.push("extract");
+      return { kind: "restored" };
+    },
+    settleStash: async () => { calls.push("settle-stash"); },
+    settleAppend: async () => { calls.push("settle-append"); },
+    settleExtract: async () => { calls.push("settle-extract"); },
+  };
+
+  const first = await runPendingRecovery(coordinator, hooks);
+  assert.equal(first.extract, undefined, "both earlier records are still pending");
+  assert.deepEqual(calls, ["stash", "settle-stash", "append", "settle-append"]);
+
+  // The autostash is gone, but the append record still blocks the extract pass.
+  calls.length = 0;
+  stash = undefined;
+  const second = await runPendingRecovery(coordinator, hooks);
+  assert.equal(second.extract, undefined, "the append record still blocks the extract");
+  assert.deepEqual(calls, ["append", "settle-append"]);
+
+  // Once both earlier records are gone, the next poll performs the extract.
+  calls.length = 0;
+  append = undefined;
+  const third = await runPendingRecovery(coordinator, hooks);
+  assert.equal(third.extract?.kind, "restored");
+  assert.deepEqual(calls, ["extract", "settle-extract"]);
+});
+
+test("the extract pass runs after earlier records settle in the same pass", async () => {
+  // Settling a record clears it, and the extract gate re-reads both records, so
+  // a pass that resolves the autostash and append may continue straight into
+  // the extract instead of waiting for the next poll. It must still run last.
+  type Outcome = { kind: "none" | "resolved" | "restored" };
+  const coordinator = new RecoveryCoordinator();
+  const calls: string[] = [];
+  let stash: string | undefined = "autostash-sha";
+  let append: { changeStash: string } | undefined = { changeStash: "append-sha" };
+  let extract: { changeStash: string; targetHash: string } | undefined = {
+    changeStash: "extract-sha",
+    targetHash: "target-sha",
+  };
+  const hooks = {
+    pendingStash: () => stash,
+    pendingAppend: () => append,
+    pendingExtract: () => extract,
+    reconcileStash: async (): Promise<Outcome> => {
+      calls.push("stash");
+      return { kind: "restored" };
+    },
+    reconcileAppend: async (): Promise<Outcome> => {
+      calls.push("append");
+      return { kind: "resolved" };
+    },
+    reconcileExtract: async (): Promise<Outcome> => {
+      calls.push("extract");
+      return { kind: "restored" };
+    },
+    settleStash: async () => {
+      calls.push("settle-stash");
+      stash = undefined;
+    },
+    settleAppend: async () => {
+      calls.push("settle-append");
+      append = undefined;
+    },
+    settleExtract: async () => {
+      calls.push("settle-extract");
+      extract = undefined;
+    },
+  };
+
+  const result = await runPendingRecovery(coordinator, hooks);
+  assert.equal(result.stash?.kind, "restored");
+  assert.equal(result.append?.kind, "resolved");
+  assert.equal(result.extract?.kind, "restored");
+  assert.deepEqual(
+    calls,
+    ["stash", "settle-stash", "append", "settle-append", "extract", "settle-extract"],
+    "the extract is applied only after the user's autostash and append records settle, and last"
+  );
+});

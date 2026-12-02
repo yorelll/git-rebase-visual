@@ -81,7 +81,7 @@ export function dismissPendingWarning(state: PendingWarningState): PendingWarnin
  * identity, so overlapping refreshes for the same record coalesce into one
  * in-flight restore instead of queueing Git writes.
  */
-export function recoveryKey(kind: "stash" | "append", identity: string): string {
+export function recoveryKey(kind: "stash" | "append" | "extract", identity: string): string {
   return `${kind}:${identity}`;
 }
 
@@ -162,10 +162,14 @@ export interface RecoverableOutcome {
 export interface RecoveryHooks<R extends RecoverableOutcome> {
   pendingStash(): string | undefined;
   pendingAppend(): { changeStash: string } | undefined;
+  /** Optional third record (revert-to-worktree/index); older callers omit it. */
+  pendingExtract?(): { changeStash: string; targetHash: string } | undefined;
   reconcileStash(sha: string): Promise<R>;
   reconcileAppend(record: { changeStash: string }): Promise<R>;
+  reconcileExtract?(record: { changeStash: string; targetHash: string }): Promise<R>;
   settleStash(outcome: R, sha: string): Promise<void>;
   settleAppend(outcome: R, record: { changeStash: string }): Promise<void>;
+  settleExtract?(outcome: R, record: { changeStash: string; targetHash: string }): Promise<void>;
   /**
    * Runs the Git-writing part of a pass under a lock. Returning `undefined`
    * means the lock was busy and the work was skipped (never queued), so the
@@ -187,9 +191,9 @@ export interface RecoveryHooks<R extends RecoverableOutcome> {
 export async function runPendingRecovery<R extends RecoverableOutcome>(
   coordinator: RecoveryCoordinator,
   hooks: RecoveryHooks<R>
-): Promise<{ stash?: R; append?: R }> {
-  const runPass = async (): Promise<{ stash?: R; append?: R }> => {
-    const result: { stash?: R; append?: R } = {};
+): Promise<{ stash?: R; append?: R; extract?: R }> {
+  const runPass = async (): Promise<{ stash?: R; append?: R; extract?: R }> => {
+    const result: { stash?: R; append?: R; extract?: R } = {};
 
     const stashSha = hooks.pendingStash();
     if (stashSha) {
@@ -206,6 +210,26 @@ export async function runPendingRecovery<R extends RecoverableOutcome>(
       result.append = await coordinator.run(recoveryKey("append", append.changeStash), async () => {
         const outcome = await hooks.reconcileAppend(append);
         await hooks.settleAppend(outcome, append);
+        return outcome;
+      });
+    }
+
+    // The extract snapshot is the selected commit's content, layered on top of
+    // whatever the user's own autostash contains. Applying it while that stash
+    // is still pending would stack two conflicting restores in one index. The
+    // extract pass therefore waits until both earlier records have settled; the
+    // next poll retries it.
+    const extract = hooks.pendingExtract?.();
+    if (
+      extract &&
+      hooks.reconcileExtract &&
+      hooks.settleExtract &&
+      !hooks.pendingStash() &&
+      !hooks.pendingAppend()
+    ) {
+      result.extract = await coordinator.run(recoveryKey("extract", extract.changeStash), async () => {
+        const outcome = await hooks.reconcileExtract!(extract);
+        await hooks.settleExtract!(outcome, extract);
         return outcome;
       });
     }

@@ -174,6 +174,8 @@ const MUTATION_LABELS: Record<string, string> = {
   generate: "AI 生成",
   apply: "应用 message",
   appendStaged: "追加暂存区",
+  revertToWorktree: "代码回退至工作区",
+  revertToIndex: "代码回退至暂存区",
   continueRebase: "Continue",
   abortRebase: "Abort",
   skipRebase: "Skip",

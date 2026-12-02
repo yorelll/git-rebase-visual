@@ -1897,6 +1897,85 @@ test("disabled menu items stay in the arrow cycle and explain themselves on acti
   }
 });
 
+// ------------------------------------------------- N15: code revert destinations
+test("the commit menu offers both code-revert destinations and refuses locked or multi targets", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(state([a, b], 3));
+    const openMenu = (id: string) =>
+      view.row(id).dispatchEvent(mouseEvent(view.dom.window, "contextmenu", { clientX: 10, clientY: 10 }));
+    const findItem = (label: string) =>
+      [...doc.querySelectorAll<HTMLButtonElement>("#menu button.item")]
+        .find((button) => button.textContent?.includes(label));
+
+    openMenu(b);
+    const menuText = doc.getElementById("menu")!.textContent ?? "";
+    assert.match(menuText, /代码回退/, "the menu names the new action group");
+    assert.ok(
+      menuText.indexOf("停靠在此 (edit)") < menuText.indexOf("代码回退至工作区"),
+      "the revert group follows the squash/fixup/edit-stop actions instead of captioning them"
+    );
+    const worktree = findItem("代码回退至工作区");
+    const index = findItem("代码回退至暂存区");
+    assert.ok(worktree && index, "both destinations are present");
+    assert.equal(worktree.getAttribute("aria-disabled"), null, "an unlocked commit can revert to the worktree");
+    assert.equal(index.getAttribute("aria-disabled"), null, "an unlocked commit can revert to the index");
+
+    worktree.click();
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(view.messages.at(-1))),
+      { type: "revertToWorktree", hash: b, source: "webview:ui" },
+      "worktree item posts the target hash, not a stale selection"
+    );
+    openMenu(b);
+    findItem("代码回退至暂存区")!.click();
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(view.messages.at(-1))),
+      { type: "revertToIndex", hash: b, source: "webview:ui" },
+      "index item posts the target hash"
+    );
+
+    const locked = state([a, b], 3);
+    (locked.commits as Array<Record<string, unknown>>)[1].locked = true;
+    view.postState(locked);
+    openMenu(b);
+    const lockedWorktree = findItem("代码回退至工作区")!;
+    const lockedIndex = findItem("代码回退至暂存区")!;
+    assert.equal(lockedWorktree.getAttribute("aria-disabled"), "true", "a locked commit is refused");
+    assert.equal(lockedIndex.getAttribute("aria-disabled"), "true", "both destinations are refused");
+    assert.match(lockedWorktree.getAttribute("aria-description") ?? "", /目标已锁定/, "the reason names the lock");
+    assert.match(lockedIndex.getAttribute("aria-description") ?? "", /目标已锁定/);
+    const beforeLockedClick = view.messages.length;
+    lockedWorktree.click();
+    lockedIndex.click();
+    assert.equal(view.messages.length, beforeLockedClick, "clicking a disabled revert item posts no mutation");
+
+    const paused = state([a, b], 3);
+    paused.rebaseInProgress = true;
+    view.postState(paused);
+    openMenu(b);
+    assert.match(findItem("代码回退至工作区")!.getAttribute("aria-description") ?? "", /变基进行中/, "a paused rebase disables both destinations");
+
+    view.postState(state([a, b], 3));
+    view.row(a).dispatchEvent(mouseEvent(view.dom.window, "click", { ctrlKey: true }));
+    view.row(b).dispatchEvent(mouseEvent(view.dom.window, "click", { ctrlKey: true }));
+    openMenu(b);
+    const batchWorktree = findItem("代码回退至工作区")!;
+    const batchIndex = findItem("代码回退至暂存区")!;
+    assert.equal(batchWorktree.getAttribute("aria-disabled"), "true", "a multi-selection is refused");
+    assert.equal(batchIndex.getAttribute("aria-disabled"), "true", "both batch destinations are refused");
+    assert.match(batchWorktree.getAttribute("aria-description") ?? "", /只支持单一 commit/, "the batch reason explains why");
+    assert.match(batchIndex.getAttribute("aria-description") ?? "", /只支持单一 commit/);
+    const beforeBatchClick = view.messages.length;
+    batchWorktree.click();
+    batchIndex.click();
+    assert.equal(view.messages.length, beforeBatchClick, "clicking a disabled batch item posts no mutation");
+  } finally {
+    view.close();
+  }
+});
+
 // ------------------------------------------------- B2-1: option name counts
 test("option names count the reachable set when a filter hides rows", () => {
   const view = createHarness();

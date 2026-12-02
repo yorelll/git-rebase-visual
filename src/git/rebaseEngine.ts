@@ -167,6 +167,33 @@ function cleanup(dir: string) {
   }
 }
 
+/**
+ * The commit an in-progress interactive rebase is replaying onto.
+ *
+ * Only needed at a root `edit` stop: the selected root has no `HEAD^`, and the
+ * empty internal commit recorded in `rebase-merge/onto` is the correct base for
+ * `git reset --soft/--mixed`. Non-root stops use the replayed predecessor
+ * (`HEAD^`) instead, because using the overall rebase base there would also
+ * capture changes from every replayed commit between the base and the target.
+ *
+ * The path is resolved through `git rev-parse --git-path`, so linked worktrees
+ * (where `.git` is a file and the real directory lives elsewhere) work too.
+ */
+export async function rebaseOntoHash(cwd: string): Promise<string | undefined> {
+  const res = await runGit(["rev-parse", "--git-path", "rebase-merge/onto"], { cwd });
+  if (res.code !== 0 || !res.stdout.trim()) {
+    return undefined;
+  }
+  const shown = res.stdout.trim();
+  const abs = path.isAbsolute(shown) ? shown : path.resolve(cwd, shown);
+  try {
+    const sha = fs.readFileSync(abs, "utf8").trim();
+    return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Continues a paused rebase after conflicts are resolved / staged. */
 export async function continueRebase(cwd: string): Promise<RebaseOutcome> {
   const env: NodeJS.ProcessEnv = {

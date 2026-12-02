@@ -246,3 +246,27 @@ test("a draft sent before Cancel is still delivered when the same target is reop
     harness.restore();
   }
 });
+
+test("every panel disposal reports itself so the host can stop an in-flight generation", () => {
+  resetStub();
+  const harness = installPanelHarness();
+  let reported = 0;
+  const panel = new ComposePanel(
+    vscodeStub.Uri.file("/tmp/grv-ext") as any,
+    () => undefined,
+    () => { reported += 1; }
+  );
+  try {
+    panel.open(payload());
+    // A native editor-tab close goes straight to `onDidDispose`; it never posts
+    // `closeCompose`. The host relies on this hook to abort the LLM request.
+    harness.panels[0].dispose();
+    assert.equal(reported, 1, "a native tab close reports disposal");
+    panel.open(payload());
+    panel.close();
+    assert.equal(reported, 2, "Cancel/Escape reports disposal too");
+  } finally {
+    panel.dispose();
+    harness.restore();
+  }
+});

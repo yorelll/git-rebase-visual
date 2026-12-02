@@ -18,7 +18,8 @@ export type WebviewMessageIntent = "ui" | "read" | "mutation";
  */
 const mutationActions = new Set([
   "reorder", "drop", "bulkDrop", "bulkLock", "rebaseTo", "lock", "unlock",
-  "openCompose", "generate", "apply", "appendStaged", "continueRebase", "abortRebase",
+  "openCompose", "generate", "apply", "appendStaged", "revertToWorktree", "revertToIndex",
+  "continueRebase", "abortRebase",
   "skipRebase", "undo", "showUndoHistory", "squash", "fixup", "commitEditAmend", "commitEditNew",
   // These perform git add, git restore, or an explicitly confirmed disk delete.
   "stageFile", "restoreFile", "stageAllFiles", "discardAllFiles", "unstageAllFiles",
@@ -52,7 +53,8 @@ export function requiresCurrentCommitHash(message: {
 }): boolean {
   const commitHashActions = new Set([
     "copyHash", "copyMessage", "openDiff", "generateDiff", "requestDetail",
-    "drop", "rebaseTo", "lock", "unlock", "appendStaged", "squash", "fixup",
+    "drop", "rebaseTo", "lock", "unlock", "appendStaged", "revertToWorktree",
+    "revertToIndex", "squash", "fixup",
   ]);
   // At an edit stop, openCompose is separately bound to the verified stopped
   // SHA, which can temporarily be outside the normal branch-range snapshot.

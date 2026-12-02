@@ -146,11 +146,24 @@ export function undoPreflight(input: {
   expectedAfterTip?: string;
   dirty: boolean;
   refExists: boolean;
+  /**
+   * The dirty paths are the content a code-revert just put back on purpose.
+   * Undo cannot reset to the old history while preserving that content, so the
+   * refusal must explain the actual situation instead of the generic message.
+   */
+  extractedContent?: boolean;
 }): UndoPreflight {
   if (input.rebaseInProgress) return { ok: false, reason: "变基进行中，不能撤销。请先 Continue 或 Abort。" };
   if (!input.refExists) return { ok: false, reason: "Undo 安全引用已不存在，不能安全撤销。" };
   if (!input.expectedAfterTip || input.head !== input.expectedAfterTip) return { ok: false, reason: "HEAD 已变化，不能撤销到过期的操作。" };
   if (input.expectedBranch && input.currentBranch !== input.expectedBranch) return { ok: false, reason: "当前分支不是该操作完成时的分支，不能撤销。" };
-  if (input.dirty) return { ok: false, reason: "工作区或暂存区有改动。请先 stash/提交，或取消撤销。" };
+  if (input.dirty) {
+    return {
+      ok: false,
+      reason: input.extractedContent
+        ? "工作区/暂存区中的改动是刚回退出的 commit 内容，Undo 无法在保留它们的同时回到旧历史。请先提交或 stash 这些内容，再撤销。"
+        : "工作区或暂存区有改动。请先 stash/提交，或取消撤销。",
+    };
+  }
   return { ok: true };
 }

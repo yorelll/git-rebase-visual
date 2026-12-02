@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as pathModule from "path";
 import { LITERAL_PATHSPECS, runGit, splitNul } from "./gitRunner";
-import { isRebaseInProgress } from "./commitLog";
+import { isAncestor, isRebaseInProgress } from "./commitLog";
 import { readStashList, stashRemoveBySha, type StashRemoveResult } from "./worktree";
 
 /**
@@ -59,6 +59,34 @@ export interface PendingAppendRecord {
    * target. Old persisted records default to false, the conservative choice.
    */
   amended?: boolean;
+}
+
+/**
+ * A persisted "revert commit to worktree/index" transaction.
+ *
+ * The stash holds the selected commit's own change, captured after the rebase
+ * stopped at it and its parent was restored as HEAD. `targetHash` is the
+ * original commit sha: while that commit is still an ancestor of HEAD, its
+ * content is guaranteed to be in the restored history (the rebase was aborted),
+ * so the snapshot is redundant. Once the rebase has permanently dropped it, the
+ * snapshot is the only copy and must be applied back.
+ */
+export interface PendingExtractRecord {
+  /**
+   * Stash created from the selected commit's content. Empty only for the
+   * pre-stash intent record: it is persisted before `git stash push`, then
+   * filled with the created sha. A crash in that gap leaves an empty sha plus
+   * the `label`, which startup recovery uses to adopt the stash entry.
+   */
+  changeStash: string;
+  /** Original selected sha; distinguishes an aborted rebase from a completed one. */
+  targetHash: string;
+  /**
+   * Unique stash subject written before the stash is created. It is the only
+   * identity available if the process dies between `stash push` and persisting
+   * its sha, so it must be exact and plugin-owned.
+   */
+  label?: string;
 }
 
 /**
@@ -186,7 +214,7 @@ export interface StashRemoval {
 export type PendingReconcile =
   | { kind: "none" }
   /** The record is moot or its content is already back; clear it silently. */
-  | { kind: "resolved"; detail: string; stashRemoved?: StashRemoval[] }
+  | { kind: "resolved"; detail: string; stashRemoved?: StashRemoval[]; contentConfirmed?: boolean }
   /** This pass restored the content; clear the record and report success. */
   | { kind: "restored"; detail: string; stashRemoved?: StashRemoval[] }
   /** Content is still only in a stash, or could not be verified; keep and warn. */
@@ -696,14 +724,17 @@ export async function stashPresence(cwd: string, sha: string): Promise<StashPres
  * content is in the index/worktree but can never compare byte-identically with
  * the stash tree. Exit 0 from that merge is a positive confirmation, and the
  * entry is one this extension created (the record keys it); it is therefore
- * safe to remove. This mode still requires `listed === true`, so it can never
- * delete an entry it cannot see or a user's entry (which has no such record).
+ * safe to remove. `"content-in-head"` is for an aborted extract: the original
+ * commit is proven to be an ancestor of HEAD, so its content is in the restored
+ * history and the snapshot is a duplicate even though it is no longer in the
+ * worktree. All modes still require `listed === true`, so removal can never
+ * touch an entry it cannot see or a user's entry (which has no such record).
  */
 async function removeOwnStash(
   cwd: string,
   sha: string,
   presence: StashPresence,
-  confirmation: "presence" | "successful-apply" = "presence"
+  confirmation: "presence" | "successful-apply" | "content-in-head" = "presence"
 ): Promise<StashRemoval[]> {
   if (presence.listed !== true) {
     return [];
@@ -989,8 +1020,16 @@ export async function reconcilePendingStash(
   if (!presence.listed) {
     // Nothing is restorable any more: the user popped, applied or dropped it.
     return presence.contentPresent
-      ? { kind: "resolved", detail: `stash 已不在列表中，且内容已在工作区（${detail}）` }
-      : { kind: "resolved", detail: `stash 已不在列表中，无可恢复内容（${detail}）` };
+      ? {
+          kind: "resolved",
+          detail: `stash 已不在列表中，且内容已在工作区（${detail}）`,
+          contentConfirmed: true,
+        }
+      : {
+          kind: "resolved",
+          detail: `stash 已不在列表中，无可恢复内容（${detail}）`,
+          contentConfirmed: false,
+        };
   }
   if (presence.probeError) {
     return {
@@ -1009,6 +1048,7 @@ export async function reconcilePendingStash(
     return {
       kind: "resolved",
       detail: `内容已在工作区，跳过重复 apply（${detail}）`,
+      contentConfirmed: true,
       stashRemoved: await removeOwnStash(cwd, sha, presence),
     };
   }
@@ -1043,6 +1083,83 @@ export async function reconcilePendingStash(
     detail: `已恢复 autostash 内容（${presenceDetail(applied.presence)}）`,
     stashRemoved: await removeOwnStash(cwd, sha, applied.presence),
   };
+}
+
+/**
+ * Reconciles a revert-to-worktree/index transaction.
+ *
+ * There are three states, and the original target sha distinguishes them
+ * without trusting a persisted phase flag:
+ *
+ *   - A rebase is still in progress: the content must stay in the stash. It is
+ *     never applied on top of a paused replay, where the index belongs to the
+ *     conflict resolution. This is checked before ancestry: if the extension
+ *     stopped between persisting the record and `rebase --skip`, HEAD is still
+ *     at the target edit stop, and treating that as an abort would delete the
+ *     snapshot immediately before a manual Skip drops the target's content.
+ *   - After the rebase ended, `targetHash` is an ancestor of HEAD: the rebase
+ *     was aborted (or never dropped the commit), so the target's content is
+ *     back in history and the captured snapshot is a duplicate. Remove the
+ *     extension's own entry.
+ *   - The rebase finished and the target is gone: apply the snapshot with the
+ *     same verified, apply-only recovery used for an autostash.
+ */
+export async function reconcilePendingExtract(
+  cwd: string,
+  record: PendingExtractRecord
+): Promise<PendingReconcile> {
+  const sha = record.changeStash;
+  const target = record.targetHash;
+  if (!/^[0-9a-f]{40,64}$/i.test(target)) {
+    return {
+      kind: "pending",
+      reason: "回退记录中的目标 commit hash 无效，无法判断历史状态",
+      stashSha: sha,
+      detail: `target=${target}`,
+    };
+  }
+  if (!/^[0-9a-f]{40,64}$/i.test(sha)) {
+    return {
+      kind: "pending",
+      reason: "回退快照记录尚未完成（stash sha 未写入），正在等待认领",
+      stashSha: sha,
+      detail: record.label ? `label=${record.label}` : "no label",
+    };
+  }
+  // Check the live rebase before ancestry. A crash between persisting this
+  // record and running `rebase --skip` leaves HEAD at the target edit stop, so
+  // the target is still an ancestor even though the extraction has not finished.
+  // Treating that as an abort would delete the only snapshot of content that a
+  // later manual `git rebase --skip` is about to drop.
+  if (await isRebaseInProgress(cwd)) {
+    const presence = await stashPresence(cwd, sha);
+    return {
+      kind: "pending",
+      reason: "变基仍在进行，回退快照将在变基结束后恢复",
+      stashSha: sha,
+      detail: presenceDetail(presence),
+      presence,
+    };
+  }
+  if (await isAncestor(cwd, target, "HEAD")) {
+    const presence = await stashPresence(cwd, sha);
+    if (presence.listed === undefined) {
+      return {
+        kind: "pending",
+        reason: `无法读取 stash 列表，暂时无法判断回退快照状态：${presence.probeError ?? "git stash list 失败"}`,
+        stashSha: sha,
+        detail: presenceDetail(presence),
+        presence,
+      };
+    }
+    return {
+      kind: "resolved",
+      detail: `目标 commit ${target.slice(0, 10)} 已回到 HEAD；回退快照内容已在历史中（${presenceDetail(presence)}）`,
+      contentConfirmed: true,
+      stashRemoved: await removeOwnStash(cwd, sha, presence, "content-in-head"),
+    };
+  }
+  return reconcilePendingStash(cwd, sha);
 }
 
 /**
