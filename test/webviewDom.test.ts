@@ -350,6 +350,132 @@ test("pointercancel and native dragstart/dragend close the drag session and its 
   }
 });
 
+test("dragging in the viewport edge band auto-scrolls and every exit path cancels the frame", () => {
+  const view = createHarness();
+  try {
+    const window = view.dom.window;
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 400 });
+    const frames: { callback?: FrameRequestCallback } = {};
+    let cancels = 0;
+    Object.defineProperty(window, "requestAnimationFrame", {
+      configurable: true,
+      value: (callback: FrameRequestCallback) => { frames.callback = callback; return 7; },
+    });
+    Object.defineProperty(window, "cancelAnimationFrame", {
+      configurable: true,
+      value: () => { cancels += 1; frames.callback = undefined; },
+    });
+    const scrolls: number[] = [];
+    Object.defineProperty(window, "scrollBy", {
+      configurable: true,
+      value: (_x: number, y: number) => { scrolls.push(y); },
+    });
+
+    view.postState(state([a, b, c], 5));
+    const grip = () => view.row(c).querySelector(".grip") as HTMLElement;
+    const trace = () => window.__grvUiTrace();
+    grip().dispatchEvent(pointerEvent(window, "pointerdown", { pointerId: 3, clientY: 200 }));
+    assert.equal(trace().autoScrolling, false, "starting a drag in the middle of the viewport scrolls nothing");
+
+    grip().dispatchEvent(pointerEvent(window, "pointermove", { pointerId: 3, clientX: 5, clientY: 3 }));
+    assert.equal(trace().autoScrolling, true, "moving into the top band arms one animation frame");
+    assert.ok(frames.callback, "a frame was requested");
+    frames.callback(0);
+    assert.equal(scrolls.length, 1, "the frame scrolls once");
+    assert.ok(scrolls[0] < 0, `the top band scrolls up (delta ${scrolls[0]})`);
+    assert.equal(trace().autoScrolling, true, "the loop re-arms while the pointer stays in the band");
+
+    grip().dispatchEvent(pointerEvent(window, "pointermove", { pointerId: 3, clientX: 5, clientY: 200 }));
+    assert.equal(trace().autoScrolling, false, "leaving the band stops the loop instead of idling");
+    assert.equal(typeof frames.callback, "undefined", "and cancels the queued frame");
+
+    grip().dispatchEvent(pointerEvent(window, "pointermove", { pointerId: 3, clientX: 5, clientY: 398 }));
+    assert.equal(trace().autoScrolling, true, "the bottom band arms too");
+    assert.ok(frames.callback, "the bottom band requested a frame");
+    frames.callback(0);
+    assert.ok(scrolls.at(-1)! > 0, `the bottom band scrolls down (delta ${scrolls.at(-1)})`);
+
+    view.dom.window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(trace().autoScrolling, false, "Escape cancels the loop");
+
+    grip().dispatchEvent(pointerEvent(window, "pointermove", { pointerId: 3, clientX: 5, clientY: 3 }));
+    window.dispatchEvent(new window.Event("blur"));
+    assert.equal(trace().autoScrolling, false, "window blur cancels the loop");
+
+    grip().dispatchEvent(pointerEvent(window, "pointermove", { pointerId: 3, clientX: 5, clientY: 3 }));
+    window.dispatchEvent(new window.Event("pointerup"));
+    assert.equal(trace().autoScrolling, false, "a window-level pointerup cancels the loop");
+
+    grip().dispatchEvent(pointerEvent(window, "pointermove", { pointerId: 3, clientX: 5, clientY: 3 }));
+    grip().dispatchEvent(pointerEvent(window, "pointercancel", { pointerId: 3, clientY: 3 }));
+    assert.equal(trace().autoScrolling, false, "pointercancel ends both the drag and the loop");
+    assert.equal(trace().dragging, false, "the drag session is closed");
+    assert.ok(cancels >= 3, `each stop cancels its frame (${cancels} cancellations)`);
+  } finally {
+    view.close();
+  }
+});
+
+test("auto-scroll repaints the drop target that moved under the stationary pointer", () => {
+  const view = createHarness();
+  try {
+    const window = view.dom.window;
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 400 });
+    const frames: { callback?: FrameRequestCallback } = {};
+    Object.defineProperty(window, "requestAnimationFrame", {
+      configurable: true,
+      value: (callback: FrameRequestCallback) => { frames.callback = callback; return 11; },
+    });
+    Object.defineProperty(window, "cancelAnimationFrame", {
+      configurable: true,
+      value: () => { frames.callback = undefined; },
+    });
+    const scrolls: number[] = [];
+    Object.defineProperty(window, "scrollBy", {
+      configurable: true,
+      value: (_x: number, y: number) => { scrolls.push(y); },
+    });
+
+    view.postState(state([a, b, c], 6));
+    const rowA = view.row(a);
+    const rowB = view.row(b);
+    Object.defineProperty(rowA, "getBoundingClientRect", {
+      configurable: true,
+      value: () => ({ top: 0, height: 20, bottom: 20, left: 0, right: 100, width: 100 }),
+    });
+    Object.defineProperty(rowB, "getBoundingClientRect", {
+      configurable: true,
+      value: () => ({ top: 30, height: 20, bottom: 50, left: 0, right: 100, width: 100 }),
+    });
+    let pointed: HTMLElement = rowA;
+    Object.defineProperty(window.document, "elementFromPoint", {
+      configurable: true,
+      value: () => pointed,
+    });
+
+    const grip = view.row(c).querySelector(".grip") as HTMLElement;
+    grip.dispatchEvent(pointerEvent(window, "pointerdown", { pointerId: 5, clientY: 200 }));
+    grip.dispatchEvent(pointerEvent(window, "pointermove", { pointerId: 5, clientX: 5, clientY: 3 }));
+    assert.equal(rowA.classList.contains("drop-before"), true, "the first frame targets row A");
+    assert.match(view.dom.window.document.getElementById("direction")!.textContent ?? "", new RegExp(a.slice(0, 8)));
+
+    // The scroll happened between frames, so the next repaint must discover B
+    // even though no pointermove fired.
+    pointed = rowB;
+    assert.ok(frames.callback, "the loop is still armed");
+    frames.callback(0);
+    assert.equal(scrolls.length, 1, "one frame scrolled once");
+    assert.equal(rowA.classList.contains("drop-before"), false, "the stale A marker is cleared");
+    assert.equal(rowB.classList.contains("drop-before"), true, "the newly visible B row gets the marker");
+    const hint = view.dom.window.document.getElementById("direction")!.textContent ?? "";
+    assert.match(hint, new RegExp(b.slice(0, 8)), "the drag hint names the row under the pointer after scrolling");
+    assert.doesNotMatch(hint, new RegExp(a.slice(0, 8)), "the hint no longer names the row scrolled away");
+    grip.dispatchEvent(pointerEvent(window, "pointercancel", { pointerId: 5, clientY: 3 }));
+  } finally {
+    view.close();
+  }
+});
+
 test("actual webview author dots show a two-character label for same-initial authors", () => {
   const view = createHarness();
   try {

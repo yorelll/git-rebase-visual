@@ -215,6 +215,69 @@ test("selected, stopped and pending-selected meta all reach AA", () => {
   }
 });
 
+test("HC Light pending meta stays AA because only its ink leaves the dimmed pair", () => {
+  // `descriptionForeground` is translucent in HC Light. The row's group opacity
+  // composites it a second time, so the pending meta fell to 3.58:1 resting and
+  // 4.29:1 hovered. The one-theme override must use the opaque body ink.
+  const override = declaration(
+    "body.vscode-high-contrast-light .commit.pending:not(.selected):not(.stopped) .commit-meta",
+    "color"
+  );
+  assert.equal(override, "var(--vscode-foreground)", "HC Light replaces the pending meta ink");
+  assert.equal(
+    declaration(".commit .commit-meta", "color"),
+    "var(--vscode-descriptionForeground)",
+    "the shared meta declaration is unchanged for the other three themes"
+  );
+  assert.equal(
+    declaration(".commit.selected .commit-meta", "color"),
+    "var(--vscode-list-inactiveSelectionForeground, var(--vscode-foreground))",
+    "selected rows keep their paired selection token"
+  );
+  assert.equal(
+    declaration(".commit.stopped .commit-meta", "color"),
+    "var(--vscode-list-activeSelectionForeground, var(--vscode-foreground))",
+    "stopped rows keep their paired selection token"
+  );
+
+  // Pinned registry values: `foreground` is #292929, `descriptionForeground` is
+  // rgba(41,41,41,.7), the sidebar is white and the HC Light hover fill is
+  // rgba(15,74,133,.1) over white.
+  const opaque = { r: 41, g: 41, b: 41, a: 1 };
+  const description = { r: 41, g: 41, b: 41, a: 0.7 };
+  const resting = { r: 255, g: 255, b: 255 };
+  const hover = { r: 231, g: 237, b: 243 };
+  const over = (colour: { r: number; g: number; b: number; a: number }, background: typeof resting, group: number) => {
+    const alpha = colour.a * group;
+    const mix = (foreground: number, behind: number) => Math.round(foreground * alpha + behind * (1 - alpha));
+    return `#${[mix(colour.r, background.r), mix(colour.g, background.g), mix(colour.b, background.b)]
+      .map((part) => part.toString(16).padStart(2, "0"))
+      .join("")}`;
+  };
+
+  for (const [state, background, group] of [
+    ["resting", resting, 0.8],
+    ["hovered", hover, 0.92],
+  ] as const) {
+    const surface = `#${[background.r, background.g, background.b]
+      .map((part) => part.toString(16).padStart(2, "0"))
+      .join("")}`;
+    const pending = ratio(over(opaque, background, group), surface);
+    assert.ok(pending >= 4.5, `HC Light ${state}: pending meta ${pending.toFixed(2)} >= 4.5`);
+
+    // The pending cue has to survive: the subject is still drawn at the same
+    // 0.8/0.92 group opacity, so it remains visibly dimmer than a normal row.
+    const normalSubject = ratio("#292929", surface);
+    assert.ok(
+      normalSubject - pending >= 1,
+      `HC Light ${state}: pending stays visibly dimmer (${normalSubject.toFixed(2)} vs ${pending.toFixed(2)})`
+    );
+  }
+
+  const before = ratio(over(description, resting, 0.8), "#ffffff");
+  assert.ok(before < 4.5, `the previous translucent pair really failed (${before.toFixed(2)} < 4.5)`);
+});
+
 // ---------------------------------------------------------------- N3: rings
 test("secondary and stopped focus rings reach 3:1 against their fills", () => {
   const secondary = declaration(".btn:not(.primary):focus-visible", "outline-color");
@@ -341,6 +404,47 @@ test("the clear control is a compact icon and the state lane uses the UI font", 
   assert.equal(declaration(".change-file .file-state", "font"), "600 11.5px var(--vscode-font-family)", "the badge uses the UI font");
   assert.equal(declaration(".change-file .file-state", "width"), "13px", "the lane width is unchanged");
   assert.equal(declaration(".change-file .file-state", "opacity"), undefined, "the badge is not dimmed");
+});
+
+test("the clear halo reaches 24x24 and a file-action halo is not forced into overlap", () => {
+  // Visual boxes measured on the rendered webview at 340px: clear is 21x18.8,
+  // a file action is 26.33-29.31 x 23.25. The pseudo-element grows only the
+  // hit region; no declaration changes width/height/padding/line-height.
+  // The × halo is asymmetric so its hit box stops at the input contentRight.
+  // At this fractional position the rendered hit box starts 1px left of the
+  // nominal inset box: left 0 measured its edge at contentRight (279.828),
+  // while a negative left measured 1px inside the text area. Nominal width is
+  // 21px visual + 0 left + 3px right = 24px; the rendered hit box measured
+  // 25px because of that left-edge pixel, so it never falls under 24.
+  assert.equal(declaration(".btn.clear-filter::after", "inset"), "-2.7px -3px -2.7px 0", "the × halo clears 24x24");
+  assert.equal(declaration(".btn.clear-filter", "padding"), "1px 6px", "the × visual box is unchanged");
+  assert.equal(declaration(".file-action", "padding"), "1px 4px", "the shared file-action declaration is unchanged");
+  assert.equal(declaration(".file-action", "min-width"), "21px", "the file-action lane is unchanged");
+  assert.equal(declaration(".change-file .file-action::after", "inset"), undefined, "no file-action halo is painted");
+
+  const clearWidth = 21 + 3;
+  const clearHeight = 18.8 + 2 * 2.7;
+  assert.ok(clearWidth >= 24 && clearHeight >= 24, `clear halo ${clearWidth}x${clearHeight} >= 24x24`);
+
+  // A file action is 23.25px tall and rows repeat every 23px. A centred 24px
+  // halo would overlap the adjacent row by 0.5px (0.375px halo overhang +
+  // 0.125px pill overhang), the adjacent visible action by 0.625px (plus that
+  // action's own 0.125px overhang), and the adjacent halo by 1.0px (24 - 23).
+  // The vertical spacing exception is unavailable because centres are 23px
+  // apart, and the 23px row is a layout invariant, so the halo is deliberately
+  // absent. The target therefore remains pre-existing AA debt; this test does
+  // not claim 2.5.8 compliance. Same-row centres are 29.82px apart, which does
+  // not fix the vertical axis.
+  const pillHeight = 23.25;
+  const rowPitch = 23;
+  const halo = 24;
+  const pillOverhang = (pillHeight - rowPitch) / 2;
+  const haloOverhang = (halo - pillHeight) / 2;
+  assert.ok(Math.abs(pillOverhang + haloOverhang - 0.5) < 1e-9, "adjacent-row overlap is 0.5px");
+  assert.ok(Math.abs(2 * pillOverhang + haloOverhang - 0.625) < 1e-9, "adjacent visible-action overlap is 0.625px");
+  assert.ok(Math.abs(halo - rowPitch - 1) < 1e-9, "adjacent-halo overlap is 1.0px");
+  const actionCentres = 26.33 / 2 + 2 + 29.31 / 2;
+  assert.ok(actionCentres >= 24, `same-row file-action centres are ${actionCentres.toFixed(2)}px apart`);
 });
 
 // ------------------------------------------------- changes list/tree toggle

@@ -265,3 +265,98 @@ test("a rebase-to action uses the snapshot it confirmed, not a refresh that land
     "the plan is the confirmed oldest-first snapshot"
   );
 });
+
+test("a manual refresh says 已刷新 only when the read actually ran, not when the lock queues it", async (t) => {
+  resetStub();
+  const cwd = createRepo();
+  stub.workspaceFolders = [{ uri: { fsPath: cwd } }];
+  stub.config["gitRebaseVisual.commitRange"] = "all";
+  commitFile(cwd, "one.txt", "one\n", "one");
+
+  const ctx = createExtensionContext();
+  const provider = new RebaseViewProvider(
+    ctx as any,
+    new LockStore(ctx.globalState as any),
+    createGitContentRequestStore(),
+    createGeneratedDiffSnapshotStore()
+  );
+  t.after(async () => {
+    (provider as any).disarmWatchdog();
+    (provider as any).mutations.forceRelease();
+    await (provider as any).recoveryPass?.catch?.(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    try {
+      removeRepo(cwd);
+    } catch {
+      // A leftover temp directory is not a test failure.
+    }
+  });
+
+  const posted: any[] = [];
+  (provider as any).view = {
+    webview: {
+      postMessage: async (message: any) => {
+        posted.push(message);
+        return true;
+      },
+    },
+  };
+  await provider.refresh();
+  posted.length = 0;
+
+  await provider.refreshFromCommand();
+  const idleToasts = posted.filter((message) => message.type === "inlineToast");
+  assert.deepEqual(
+    idleToasts.map((message) => message.message),
+    ["已刷新"],
+    "an idle manual refresh reports that the state was actually read"
+  );
+  assert.ok(
+    idleToasts.every((message) => !message.message.includes("排队")),
+    "the idle path never reports a queued refresh"
+  );
+
+  const acquired = (provider as any).mutations.tryAcquire({
+    action: "test",
+    label: "测试操作",
+    source: "test",
+  });
+  assert.ok(acquired, "the test owns the lock");
+  posted.length = 0;
+
+  await provider.refreshFromCommand();
+  const busyToasts = posted.filter((message) => message.type === "inlineToast");
+  assert.deepEqual(
+    busyToasts.map((message) => message.message),
+    ["刷新已排队，当前操作完成后会自动更新"],
+    "a busy manual refresh reports the queue instead of claiming success"
+  );
+  assert.ok(
+    busyToasts.every((message) => message.message !== "已刷新"),
+    "the busy path must not say 已刷新"
+  );
+  assert.equal(posted.filter((message) => message.type === "state").length, 0, "nothing was rendered while busy");
+
+  // The release path is what actually runs the queued read. It must publish the
+  // state but must not produce a second, belated "已刷新" toast for the request
+  // that already told the user it was queued.
+  (provider as any).mutations.release(acquired.owner);
+  (provider as any).flushDeferredRefresh();
+  await (provider as any).refreshInFlight;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  const toastsAfterRelease = posted.filter((message) => message.type === "inlineToast");
+  assert.deepEqual(
+    toastsAfterRelease.map((message) => message.message),
+    ["刷新已排队，当前操作完成后会自动更新"],
+    "the release-path pump does not add another toast"
+  );
+  assert.ok(
+    toastsAfterRelease.every((message) => message.message !== "已刷新"),
+    "the automatic pump never claims a manual refresh it did not serve"
+  );
+  assert.ok(
+    posted.some((message) => message.type === "state"),
+    "the release-path pump still publishes the state"
+  );
+});

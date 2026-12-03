@@ -458,6 +458,19 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
 /* The button itself must be hit-testable even while the strip is at opacity:0:
    that press is what reveals the row in the first place. */
 .file-action { min-width: 21px; padding: 1px 4px; font: 12px var(--vscode-editor-font-family, monospace); pointer-events: auto; }
+/* Target size, measured on the rendered webview at 340px. The pill draws
+   26.33x23.25 (the shared `.btn` rule sets padding/font, so this is not the
+   21x20 the declaration suggests). Width passes 24. Height does not, and this
+   rule does not claim WCAG 2.5.8 compliance: that shortfall is pre-existing AA
+   debt, not something this change introduces. Rows repeat every 23px and the
+   pill already overhangs its row by 0.125px per side. A centred 24px halo
+   would therefore overlap the adjacent row by 0.5px (0.375 + 0.125), the
+   adjacent visible action by 0.625px (plus that action's own 0.125px
+   overhang), and the adjacent halo by 1.0px (24 - 23). The vertical spacing
+   exception is unavailable too: centres are 23px apart. The 23px row height is
+   a layout invariant, so the halo must not be forced. Same-row centres are
+   29.82px apart, but that alone does not make the vertical axis compliant. Do
+   not add `.file-action::after` without first changing the row pitch. */
 @media (hover: none) { .file-actions, .file-group-actions, .changes-view-toggle { opacity: 1; } }
 
 .direction,
@@ -671,6 +684,24 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
    pre-existing selection-colour issue that opacity cannot solve. */
 .commit.pending:hover {
   opacity: 0.92;
+}
+
+/* HC Light is the one theme whose `descriptionForeground` is itself translucent
+   (rgba(41,41,41,.7)). The group opacity 0.8 composites it a second time, so the
+   meta line lands on #878787 over white: 3.58:1 at rest and 4.29:1 on the
+   hover fill, both below AA. Raising the group opacity is not an option — the
+   hover fill would need ~0.98, which erases the "待重放" cue. Use the theme's
+   opaque body ink only for this one token instead: at the unchanged 0.8 group
+   opacity it resolves to #545454 (7.60:1 resting, 9.84:1 hovered, measured on
+   the rendered webview). Dark/Light already have an opaque
+   `descriptionForeground` (4.65/5.85 resting) and HC Black's translucent white
+   still reaches 6.48:1, so they keep the shared declaration unchanged.
+   The :not() guards keep `.commit.selected/.stopped .commit-meta` winning, so a
+   user-customised `list.*SelectionForeground` is not replaced by body ink; the
+   default HC Light selection tokens are undefined and already fall back to the
+   same foreground, measured at 6.83:1. */
+body.vscode-high-contrast-light .commit.pending:not(.selected):not(.stopped) .commit-meta {
+  color: var(--vscode-foreground);
 }
 
 .pending-boundary {
@@ -1072,6 +1103,26 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   padding: 1px 6px;
   font-size: 14px;
   line-height: 1.2;
+}
+
+/* WCAG 2.2 target size: the visible × is 21x18.8 (measured at 340px), below
+   24x24. The clear control has no adjacent button — the field and count are not
+   part of the action strip — so the halo can grow to 24x24 without overlap.
+   The inset is asymmetric on purpose. At this fractional layout position the
+   rendered hit box starts one CSS px left of the nominal inset box: left: 0
+   measures its edge at the input's contentRight (279.828 at 340px), so the
+   last 0.5px of text area still hit-tests as INPUT and places the caret.
+   A negative left inset measured one px further left, i.e. inside the text
+   area, so the left side must stay 0. The right side grows 3px (nominal 24px
+   wide; the same left-edge pixel makes the measured hit box 25px, never
+   narrower) and both vertical edges 2.7px (18.8 + 5.4 = 24.2; the extra 0.1px
+   keeps subpixel layout from landing just under 24). The pseudo paints
+   nothing, so the glyph, input height and controls row are unchanged. */
+.btn.clear-filter::after {
+  content: "";
+  position: absolute;
+  inset: -2.7px -3px -2.7px 0;
+  pointer-events: auto;
 }
 
 /* The shared press feedback scales from the centre; without re-stating the

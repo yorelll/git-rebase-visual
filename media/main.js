@@ -35,6 +35,13 @@
   let stateLoaded = false;
   let drag = null;
   let dragHint = "";
+  // Viewport-edge auto-scroll for a pointer reorder. The loop exists only while
+  // a drag pointer is inside an edge band; `endDrag`, pointerup/cancel, blur and
+  // Escape cancel the frame, so nothing ticks once the session is over.
+  let autoScrollFrame = null;
+  let autoScrollPoint = null;
+  const autoScrollEdge = 44;
+  const autoScrollMaxStep = 16;
   // Roving tabindex: exactly one commit row is `tabIndex=0` at a time. This is
   // the row kept as active across list rebuilds; `state.activeHash` remains the
   // host-facing notion of the active commit, so a focused row also sets it.
@@ -1225,24 +1232,20 @@
       drag = { sourceHash: c.hash, revision: state.canonicalRevision, canonicalOrder: [...state.canonicalOrder], filter: isFilterActive(), pointerId };
       row.classList.add("dragging"); hideTooltip(); setDragHint(`正在移动 ${short(c.hash)}；顶部为较早，底部为较新`); return true;
     }
-    function pointerTarget(event) {
-      const target = document.elementFromPoint(event.clientX, event.clientY)?.closest(".commit");
-      if (!target || !drag) return undefined;
-      const hash = target.dataset.hash; if (!hash || hash === drag.sourceHash) return undefined;
-      return { row: target, hash, after: event.clientY > target.getBoundingClientRect().top + target.getBoundingClientRect().height / 2 };
-    }
     grip.addEventListener("pointerdown", (event) => {
       if (!startDrag(event.pointerId)) return;
-      event.preventDefault(); grip.setPointerCapture?.(event.pointerId); announce(`已开始移动 ${short(c.hash)}；移动到目标上方或下方后松开。`);
+      event.preventDefault(); grip.setPointerCapture?.(event.pointerId);
+      announce(`已开始移动 ${short(c.hash)}；移动到目标上方或下方后松开。`);
     });
     grip.addEventListener("pointermove", (event) => {
       if (!drag || drag.pointerId !== event.pointerId) return;
-      const target = pointerTarget(event); clearDropMarkers();
-      if (target) { target.row.classList.add(target.after ? "drop-after" : "drop-before"); setDragHint(`将 ${short(drag.sourceHash)} 移动到 ${short(target.hash)} ${target.after ? "之后" : "之前"}`); }
+      trackAutoScroll(event.clientX, event.clientY);
+      paintDragTarget(dragTargetAt(event.clientX, event.clientY));
     });
     grip.addEventListener("pointerup", (event) => {
       if (!drag || drag.pointerId !== event.pointerId) return;
-      const target = pointerTarget(event);
+      stopAutoScroll();
+      const target = dragTargetAt(event.clientX, event.clientY);
       if (target) completeDrag({ anchorHash: target.hash, after: target.after });
       else endDrag();
     });
@@ -1422,7 +1425,68 @@
     render();
     announceRepositorySelection();
   }
+  function requestAutoScrollFrame() {
+    return typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame(autoScrollStep)
+      : setTimeout(autoScrollStep, 16);
+  }
+  function cancelAutoScrollFrame(frame) {
+    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(frame);
+    else clearTimeout(frame);
+  }
+  /** Pixels this frame: proportional to how far into the 44px edge band it is. */
+  function autoScrollVelocity(clientY) {
+    const height = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (!height) return 0;
+    const edge = Math.min(autoScrollEdge, height / 2);
+    if (clientY < edge) return -Math.ceil(((edge - clientY) / edge) * autoScrollMaxStep);
+    if (clientY > height - edge) return Math.ceil(((clientY - (height - edge)) / edge) * autoScrollMaxStep);
+    return 0;
+  }
+  function stopAutoScroll() {
+    if (autoScrollFrame !== null) cancelAutoScrollFrame(autoScrollFrame);
+    autoScrollFrame = null;
+    autoScrollPoint = null;
+  }
+  /** The row under the pointer, recomputed after every auto-scroll step too. */
+  function dragTargetAt(clientX, clientY) {
+    const target = document.elementFromPoint(clientX, clientY)?.closest(".commit");
+    if (!target || !drag) return undefined;
+    const hash = target.dataset.hash;
+    if (!hash || hash === drag.sourceHash) return undefined;
+    const rect = target.getBoundingClientRect();
+    return { row: target, hash, after: clientY > rect.top + rect.height / 2 };
+  }
+  function paintDragTarget(target) {
+    clearDropMarkers();
+    if (!target || !drag) return;
+    target.row.classList.add(target.after ? "drop-after" : "drop-before");
+    setDragHint(`将 ${short(drag.sourceHash)} 移动到 ${short(target.hash)} ${target.after ? "之后" : "之前"}`);
+  }
+  function autoScrollStep() {
+    autoScrollFrame = null;
+    if (!drag || !autoScrollPoint) return;
+    const step = autoScrollVelocity(autoScrollPoint.y);
+    if (!step) { autoScrollPoint = null; return; }
+    window.scrollBy(0, step);
+    // The pointer itself did not move but the row under it did.
+    paintDragTarget(dragTargetAt(autoScrollPoint.x, autoScrollPoint.y));
+    autoScrollFrame = requestAutoScrollFrame();
+  }
+  /** Arms/maintains the loop; leaving the band cancels it instead of idling. */
+  function trackAutoScroll(clientX, clientY) {
+    if (!drag) { stopAutoScroll(); return; }
+    autoScrollPoint = { x: clientX, y: clientY };
+    if (!autoScrollVelocity(clientY)) {
+      if (autoScrollFrame !== null) cancelAutoScrollFrame(autoScrollFrame);
+      autoScrollFrame = null;
+      return;
+    }
+    if (autoScrollFrame === null) autoScrollFrame = requestAutoScrollFrame();
+  }
+
   function endDrag(clear = true, applyDeferred = true) {
+    stopAutoScroll();
     document.querySelectorAll(".commit.dragging").forEach((row) => row.classList.remove("dragging"));
     drag = null;
     clearDropMarkers();
@@ -1641,6 +1705,9 @@
   document.addEventListener("compositionstart", () => { isComposingInput = true; }, true);
   document.addEventListener("compositionend", () => { isComposingInput = false; }, true);
   document.addEventListener("keydown", (event) => {
+    // Escape ends the viewport-edge loop even if the pointer is still parked in
+    // the band; the drag itself keeps its existing cancel semantics.
+    if (event.key === "Escape") stopAutoScroll();
     const target = event.target;
     const editable = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable;
     if (isComposingInput || event.isComposing || editable) {
@@ -1657,9 +1724,9 @@
     pointerDownInChanges = true;
     schedulePointerHoldTimeout();
   }, true);
-  window.addEventListener("pointerup", () => { if (pointerDownInChanges) setTimeout(flushPointerHold, 0); }, true);
-  window.addEventListener("pointercancel", flushPointerHold, true);
-  window.addEventListener("blur", flushPointerHold);
+  window.addEventListener("pointerup", () => { stopAutoScroll(); if (pointerDownInChanges) setTimeout(flushPointerHold, 0); }, true);
+  window.addEventListener("pointercancel", () => { stopAutoScroll(); flushPointerHold(); }, true);
+  window.addEventListener("blur", () => { stopAutoScroll(); flushPointerHold(); });
   repositorySelectEl?.addEventListener("change", () => {
     const root = repositorySelectEl.value;
     if (!root) return;
@@ -1712,6 +1779,7 @@
     menuScrollCloseCount,
     menuClosing,
     dragging: !!drag,
+    autoScrolling: autoScrollFrame !== null,
     deferredRefresh: !!deferredState,
     filterText,
     selectedHashes: [...selectedHashes],

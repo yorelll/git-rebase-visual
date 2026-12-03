@@ -103,7 +103,7 @@ import { ensureEditStopTarget, writeEditStopCommit } from "./editStopCommit";
 import { validateReorderRequest } from "./rebaseReorderState";
 import { nextCanonicalSnapshotRevision } from "./canonicalSnapshot";
 import { ComposePanel } from "./composePanel";
-import { refreshFeedback } from "./refreshFeedbackPolicy";
+import { type RefreshOutcome, refreshFeedback } from "./refreshFeedbackPolicy";
 import {
   MutationLock,
   MutationOwner,
@@ -239,6 +239,13 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   private refreshQueuedFull = false;
   private refreshInFlight?: Promise<void>;
   private refreshGeneration = 0;
+  /**
+   * Request bookkeeping for the manual-refresh toast. A request is "completed"
+   * only if a full pump run consumed it; if the write lock was held (or the
+   * pump exited while it was), it is still queued and the toast must say so.
+   */
+  private refreshRequested = 0;
+  private refreshSatisfied = 0;
   /**
    * Repeated busy clicks against the same owner must not stack notifications.
    * The id changes for every new operation, and the window is reset when an
@@ -579,8 +586,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
 
   /** User-initiated title/command refresh with quiet polling kept separate. */
   public async refreshFromCommand(): Promise<void> {
-    await this.refresh();
-    const feedback = refreshFeedback("command");
+    const outcome = await this.refresh();
+    const feedback = refreshFeedback("command", outcome);
     if (feedback) toast("info", feedback);
   }
 
@@ -600,14 +607,19 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * triggered by a write is always later than any refresh that started before
    * that write.
    */
-  public refresh(): Promise<void> {
+  public refresh(): Promise<RefreshOutcome> {
     // A full refresh (recovery included) is write-capable; while the mutation
-    // lock is held it must wait, exactly like before.
+    // lock is held it must wait, exactly like before. The request id lets the
+    // caller distinguish "this request was consumed" from "it is still queued
+    // behind the lock", which is what the manual-refresh toast reports.
+    const request = ++this.refreshRequested;
     this.refreshQueuedFull = true;
     if (this.mutations.isBusy()) {
-      return Promise.resolve();
+      return Promise.resolve("queued");
     }
-    return this.pumpRefreshes();
+    return this.pumpRefreshes().then(
+      () => (this.refreshSatisfied >= request ? "completed" : "queued") as RefreshOutcome
+    );
   }
 
   /**
@@ -651,7 +663,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
           const busy = this.mutations.isBusy();
           if (this.refreshQueuedFull && !busy) {
             // A full run also renders the read-only state, so it satisfies any
-            // read-only request that arrived alongside it.
+            // read-only request that arrived alongside it. Mark every request
+            // seen so far as consumed before the await: a request that arrives
+            // during the run sets the flag again and gets its own pass.
+            this.refreshSatisfied = this.refreshRequested;
             this.refreshQueuedFull = false;
             this.refreshQueued = false;
             await this.refreshOnce(true);
@@ -1460,11 +1475,12 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         case "ready":
           await this.refresh();
           break;
-        case "refresh":
-          await this.refresh();
-          const feedback = refreshFeedback("webview");
+        case "refresh": {
+          const outcome = await this.refresh();
+          const feedback = refreshFeedback("webview", outcome);
           if (feedback) toast("info", feedback);
           break;
+        }
         case "copyHash":
           await vscode.env.clipboard.writeText(m.hash);
           toast("info", `已复制 ${m.hash}`);
