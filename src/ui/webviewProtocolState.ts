@@ -27,7 +27,7 @@ const mutationActions = new Set([
 
 const readActions = new Set([
   "copyHash", "copyMessage", "openDiff", "generateDiff", "bulkGenerateDiff", "openWorktreeDiff", "requestDetail",
-  "copyText", "openLlmSettings", "ready", "refresh",
+  "copyText", "openLlmSettings", "ready", "refresh", "selectRepository",
 ]);
 
 /**

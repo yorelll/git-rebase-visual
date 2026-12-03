@@ -22,6 +22,37 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   display: none !important;
 }
 
+/* One native select at the top: keyboard and screen-reader support come from the
+   platform control, and VS Code's dropdown tokens keep light/dark theming. */
+.repository-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--vscode-panel-border);
+  background: var(--vscode-sideBarSectionHeader-background, transparent);
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+}
+.repository-bar > label {
+  flex: 0 0 auto;
+}
+.repository-bar > select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  color: var(--vscode-dropdown-foreground);
+  background: var(--vscode-dropdown-background);
+  border: 1px solid var(--vscode-dropdown-border, var(--vscode-panel-border));
+  border-radius: 2px;
+  font: inherit;
+}
+.repository-bar > select:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
 /* The context box always occupies exactly one line. Success feedback overlays
    its text instead of inserting an element above the commit list. */
 .branch-context {

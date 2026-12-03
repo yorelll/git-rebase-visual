@@ -68,6 +68,13 @@ import {
   getCollapseLockedRuns,
   isLlmConfigured,
 } from "../config";
+import {
+  RepositoryEntry,
+  chooseRepository,
+  discoverWorkspaceRepositories,
+  editorFileSystemPath,
+  findRepository,
+} from "../git/repositoryCatalog";
 import { currentCommitSelection, rebaseProgressState } from "./rebaseState";
 import { branchContext, upstreamNoteDetail } from "./rebasePresentation";
 import { describeDeletion, describePush, isDeletionRefspec, pushDestination, pushSource, PushKind } from "./pushNotification";
@@ -136,6 +143,8 @@ import {
 const PENDING_STASH_KEY = "gitRebaseVisual.pendingStash";
 const PENDING_APPEND_KEY = "gitRebaseVisual.pendingAppend";
 const PENDING_EXTRACT_KEY = "gitRebaseVisual.pendingExtract";
+/** Per-workspace selection, stored as the resolved repository root. */
+const SELECTED_REPOSITORY_KEY = "gitRebaseVisual.selectedRepository";
 let inlineToastSink: ((message: string, duration?: number) => void) | undefined;
 /** One busy-feedback pair per owner per window, so repeated clicks stay quiet. */
 const BUSY_FEEDBACK_WINDOW_MS = 2000;
@@ -166,12 +175,36 @@ interface FromWebview {
   [k: string]: any;
 }
 
+/**
+ * Context retained while an edit/conflict stop awaits Continue or Abort.
+ *
+ * `repository` is part of the identity, not decoration: the panel can switch
+ * repositories while a rewrite is paused. Continue/Abort must only ever act on
+ * the record belonging to the repository they are running in, so a paused
+ * rewrite in repo A can never complete A's Undo checkpoint against repo B's tip.
+ */
+interface PendingRewrite {
+  repository: string;
+  operation: string;
+  oldTip: string | undefined;
+  affectedCount: number;
+  /** Base of the rebase that produced this pause, for the bounded lock audit. */
+  base?: RebaseBase;
+  undoRecord?: UndoRecord;
+}
+
 export class RebaseViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "gitRebaseVisual.commits";
 
   private view?: vscode.WebviewView;
   private commits: Commit[] = [];
   private root?: string;
+  /** Every distinct repository reachable from the workspace folders, folder order. */
+  private repositories: RepositoryEntry[] = [];
+  /** Persisted/in-memory selection. `root` may be briefly clear after an error. */
+  private selectedRepository?: string;
+  /** Folder count is sent to the webview so the switcher can stay hidden when trivial. */
+  private workspaceFolderCount = 0;
   /** Owner-identified write lock; replaces the old naked `busy` boolean. */
   private readonly mutations = new MutationLock();
   private watchdog?: NodeJS.Timeout;
@@ -225,15 +258,27 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
   private refreshTimer?: NodeJS.Timeout;
   private statusPoller?: NodeJS.Timeout;
   private statusPollerStarted = false;
-  /** Details retained while an edit/conflict stop awaits Continue or Abort. */
-  private pendingRewrite?: {
-    operation: string;
-    oldTip: string | undefined;
-    affectedCount: number;
-    /** Base of the rebase that produced this pause, for the bounded lock audit. */
-    base?: RebaseBase;
-    undoRecord?: UndoRecord;
-  };
+  /**
+   * Paused rewrites keyed by repository root, never one global slot.
+   *
+   * A switch is deliberately allowed while a rewrite is paused (browsing another
+   * repository mid-rebase is legitimate), so several repositories can each have
+   * a pause. A single slot would either lose the record when the next repository
+   * pauses or, worse, let Continue/Abort in repo B complete A's record against
+   * B's tip. Per-root keys make the isolation structural.
+   */
+  private readonly pendingRewrites = new Map<string, PendingRewrite>();
+  /**
+   * Last root this session asked to persist, so a failed write is not retried
+   * on every 1.5 s poll. An explicit switch always forces one more attempt.
+   */
+  private selectionPersistAttempted?: string;
+  /** Tail of the serialized selection writes; newest request wins. */
+  private selectionPersistTail: Promise<void> = Promise.resolve();
+  /** Latest root waiting for the serialized write. */
+  private selectionPersistPending?: string;
+  /** Root whose persistence failure was already surfaced to the user. */
+  private selectionPersistFailureFor?: string;
   private readonly output: vscode.OutputChannel;
   private readonly undo: UndoJournal;
   private readonly statusBar: vscode.StatusBarItem;
@@ -279,6 +324,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       vscode.workspace.onDidDeleteFiles(() => this.scheduleRefresh()),
       vscode.workspace.onDidRenameFiles(() => this.scheduleRefresh()),
       vscode.workspace.onDidSaveTextDocument(() => this.scheduleRefresh()),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => this.scheduleRefresh()),
       // An editor click lives outside the webview document. Public window/editor
       // events are the only reliable bridge for dismissing an open webview menu.
       vscode.window.onDidChangeActiveTextEditor(() => this.post({ type: "closeMenu", source: "host:activeEditor" })),
@@ -337,8 +383,147 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     void this.refresh();
   }
 
+  /**
+   * The repository actions must run in, or undefined when none is safe.
+   *
+   * Multi-root workspaces are why the old `workspaceFolders[0]` fallback was
+   * removed: a command/dispatch that ran before the first refresh completed
+   * could write to folder 0 while the panel was about to show another
+   * repository. Returning undefined makes those callers no-op instead.
+   *
+   * The single-folder fallback is safe and kept: with exactly one workspace
+   * folder there is no second repository the panel could be showing, so folder
+   * 0 is the only candidate even before the first selection is published.
+   */
   private cwd(): string | undefined {
-    return this.root ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const selected = this.root ?? this.selectedRepository;
+    if (selected) return selected;
+    const folders = vscode.workspace.workspaceFolders;
+    return folders?.length === 1 ? folders[0]?.uri.fsPath : undefined;
+  }
+
+  private pendingRewriteFor(root: string | undefined): PendingRewrite | undefined {
+    return root ? this.pendingRewrites.get(root) : undefined;
+  }
+
+  private setPendingRewrite(record: PendingRewrite): void {
+    this.pendingRewrites.set(record.repository, record);
+  }
+
+  /** Removes and returns the pause for one repository; never another's. */
+  private takePendingRewrite(root: string | undefined): PendingRewrite | undefined {
+    const record = this.pendingRewriteFor(root);
+    if (record && root) this.pendingRewrites.delete(root);
+    return record;
+  }
+
+  private clearPendingRewrite(root: string | undefined): void {
+    if (root) this.pendingRewrites.delete(root);
+  }
+
+  /**
+   * Drops every action-visible fact tied to a repository. Called when the
+   * selected repository errors or changes so an old root can never receive a
+   * mutation just because its last successful refresh is still in memory.
+   */
+  private forgetRepository(root: string | undefined): void {
+    if (root) {
+      this.diffRequests.invalidateRepository(root);
+      this.generatedDiffSnapshots.invalidateRepository(root);
+      this.commitDiffCache.clear();
+    }
+    // `pendingRewrites` is deliberately NOT cleared here. A paused rewrite must
+    // survive switching away and back; Continue/Abort look it up by `this.root`
+    // and therefore cannot see another repository's record.
+    this.root = undefined;
+    this.commits = [];
+    this.lockedHashes.clear();
+    this.canonicalSnapshotKey = undefined;
+    this.pendingWarnings = EMPTY_PENDING_WARNINGS;
+    this.recoveryNotice = undefined;
+    this.recoveryFailures = 0;
+    this.recoveryNotBefore = 0;
+  }
+
+  private clearSelectedRepository(): void {
+    this.forgetRepository(this.root ?? this.selectedRepository);
+    this.selectedRepository = undefined;
+  }
+
+  /** State fields every webview frame carries so the switcher never goes stale. */
+  private repositoryState(): Record<string, unknown> {
+    return {
+      repositories: this.repositories.map((entry) => ({
+        root: entry.root,
+        label: entry.label,
+        title: entry.title,
+      })),
+      selectedRepository: this.root ?? this.selectedRepository,
+      workspaceFolderCount: this.workspaceFolderCount,
+    };
+  }
+
+  /**
+   * Persists the repository selection, one write at a time and latest-wins.
+   *
+   * The live selection is authoritative for this session (see
+   * `chooseRepository`), so a failed write must not change what the panel
+   * shows: it keeps the in-memory choice, logs the failure, and says so in the
+   * sidebar. Serializing the writes is what stops an older `update` from
+   * landing after a newer one when the user switches twice quickly.
+   */
+  private persistSelectedRepository(root: string, force = false): Promise<void> {
+    if (!force && this.selectionPersistAttempted === root) {
+      return Promise.resolve();
+    }
+    this.selectionPersistAttempted = root;
+    this.selectionPersistPending = root;
+    const write = async (): Promise<void> => {
+      const target = this.selectionPersistPending;
+      if (target === undefined) return;
+      this.selectionPersistPending = undefined;
+      try {
+        await this.ctx.workspaceState.update(SELECTED_REPOSITORY_KEY, target);
+        if (this.selectionPersistFailureFor === target) {
+          this.selectionPersistFailureFor = undefined;
+        }
+      } catch (error) {
+        this.log(
+          "repository",
+          `保存仓库选择失败：${String((error as any)?.message ?? error)}`
+        );
+        if (this.selectionPersistFailureFor !== target) {
+          this.selectionPersistFailureFor = target;
+          // A log line is not visible in the sidebar, and this is a user-facing
+          // consequence (the choice survives only until the window reloads).
+          this.post({
+            type: "inlineToast",
+            level: "warn",
+            message:
+              `无法保存仓库选择；本次会话仍保持 ${target}，重新加载窗口后可能回到上一次保存的仓库。`,
+            duration: 6000,
+          });
+        }
+      }
+    };
+    this.selectionPersistTail = this.selectionPersistTail.then(write, write);
+    return this.selectionPersistTail;
+  }
+
+  /** Resolves the active editor's repository without making it a hard dependency. */
+  private async activeEditorRepository(entries: readonly RepositoryEntry[]): Promise<string | undefined> {
+    // `editorFileSystemPath` accepts remote (`vscode-remote`, `vscode-vfs`) and
+    // unknown file-backed schemes by requiring an absolute `fsPath`; see the
+    // rule and its rationale in `repositoryCatalog.ts`.
+    const fsPath = editorFileSystemPath(vscode.window.activeTextEditor?.document?.uri);
+    if (!fsPath) return undefined;
+    try {
+      const root = await repoRoot(path.dirname(fsPath));
+      return findRepository(entries, root)?.root;
+    } catch (error) {
+      this.log("repository", `读取活动编辑器仓库失败：${String((error as any)?.message ?? error)}`);
+      return undefined;
+    }
   }
 
   private startStatusPolling(): void {
@@ -526,23 +711,84 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         this.post(msg);
       }
     };
-    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!folder) {
-      return postCurrent({ type: "state", error: "No workspace folder open." });
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    this.workspaceFolderCount = folders.length;
+    if (!folders.length) {
+      this.repositories = [];
+      this.clearSelectedRepository();
+      return postCurrent({
+        type: "state",
+        error: "No workspace folder open.",
+        ...this.repositoryState(),
+      });
     }
-    const root = await repoRoot(folder);
-    if (!root) {
-      return postCurrent({ type: "state", error: "Not a git repository." });
+    // Every workspace folder is resolved independently. This is what makes a
+    // subfolder (or folder 0 itself not being a repository) work: the first
+    // folder is no longer the only candidate.
+    const repositories = await discoverWorkspaceRepositories(
+      folders,
+      repoRoot,
+      (folder, error) => this.log("repository", `无法解析仓库 ${folder}：${String((error as any)?.message ?? error)}`)
+    );
+    if (!isCurrent()) return;
+    this.repositories = repositories;
+    if (!repositories.length) {
+      this.clearSelectedRepository();
+      return postCurrent({
+        type: "state",
+        error: "Not a git repository.",
+        ...this.repositoryState(),
+      });
     }
-    if (!isCurrent()) {
-      return;
+
+    const storedRoot = this.ctx.workspaceState.get<string>(SELECTED_REPOSITORY_KEY);
+    const storedEntry = findRepository(repositories, storedRoot);
+    const currentEntry = findRepository(repositories, this.selectedRepository);
+    // The active-editor probe spawns Git, so only do it when neither persisted
+    // nor in-memory selection can answer the question.
+    const activeRoot = !storedEntry && !currentEntry
+      ? await this.activeEditorRepository(repositories)
+      : undefined;
+    if (!isCurrent()) return;
+    const selection = chooseRepository(repositories, {
+      storedRoot,
+      currentRoot: this.selectedRepository,
+      activeRoot,
+    });
+    const entry = selection.entry;
+    if (!entry) {
+      this.repositories = [];
+      this.clearSelectedRepository();
+      return postCurrent({
+        type: "state",
+        error: "Not a git repository.",
+        ...this.repositoryState(),
+      });
     }
-    if (this.root && this.root !== root) {
-      this.diffRequests.invalidateRepository(this.root);
-      this.generatedDiffSnapshots.invalidateRepository(this.root);
-      this.commitDiffCache.clear();
+    if (selection.storedMissing) {
+      this.log(
+        "repository",
+        `已保存的仓库 ${selection.storedMissing} 不在当前工作区，改选 ${entry.root}。`
+      );
     }
+    const root = entry.root;
+    const previousRoot = this.root ?? this.selectedRepository;
+    if (previousRoot && previousRoot !== root) {
+      this.log("repository", `切换仓库 ${previousRoot} → ${root}（${entry.label}）`);
+      this.forgetRepository(previousRoot);
+      this.compose.close();
+    } else if (!this.selectedRepository) {
+      this.log("repository", `选择仓库 ${root}（${entry.label}）`);
+    }
+    this.selectedRepository = root;
     this.root = root;
+    if (storedRoot !== root) {
+      // Cold start/fallback persistence goes through the same serialized queue
+      // as an explicit switch; a failure keeps the live selection and is
+      // surfaced by `persistSelectedRepository`.
+      await this.persistSelectedRepository(root);
+      if (!isCurrent()) return;
+    }
 
     // Startup capability check: surface a clear warning banner (and continue in
     // a degraded read-only fashion) when the installed Git is too old or missing
@@ -556,6 +802,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         type: "state",
         error: gitOk.message ?? "Git 环境异常。",
         rebaseInProgress: false,
+        ...this.repositoryState(),
       });
       return;
     }
@@ -630,7 +877,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     });
     const range = await resolveRange(root, rangeConfig, tipRef ?? "HEAD");
     if ("error" in range) {
-      return postCurrent({ type: "state", error: range.error, rebaseInProgress, ...presentation, collapseLockedRuns: getCollapseLockedRuns() });
+      return postCurrent({ type: "state", error: range.error, rebaseInProgress, ...presentation, collapseLockedRuns: getCollapseLockedRuns(), ...this.repositoryState() });
     }
 
     let commits: Commit[];
@@ -644,7 +891,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       // leaves the user with `error` only (which names the Git failure but not
       // "and therefore the divergence is unknown"). Everything else presentation
       // carries (branch, upstream, counts) is still truthful in this state.
-      return postCurrent({ type: "state", error: String(e.message ?? e), rebaseInProgress, ...presentation });
+      return postCurrent({ type: "state", error: String(e.message ?? e), rebaseInProgress, ...presentation, ...this.repositoryState() });
     }
 
     const [stoppedAt, atEditStop, conflictPaths, todoFiles, userEmail] = rebaseInProgress
@@ -720,6 +967,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         lockedHashes: lockedSet,
       }
     );
+    // A repository switch increments the generation while this refresh may be
+    // waiting on Git; never publish a snapshot for the repository it left.
+    if (!isCurrent()) return;
     if (recover) {
       // Only a write-capable refresh may replace the snapshot that actions read
       // (`this.commits`, `this.lockedHashes`, `canonicalRevision`). A read-only
@@ -740,6 +990,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     postCurrent({
       type: "state",
       rebaseInProgress,
+      ...this.repositoryState(),
       stoppedAt,
       ...progress,
       llmConfigured: isLlmConfigured(),
@@ -992,8 +1243,8 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
    * removes a stash entry that the reconcile pass did not itself fully verify.
    */
   public async resetExtensionState(): Promise<void> {
-    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    const root = folder ? await repoRoot(folder) : undefined;
+    const candidate = this.cwd();
+    const root = candidate ? await repoRoot(candidate) : undefined;
     if (!root) {
       toast("warn", "未打开 Git 仓库，没有需要清理的状态。");
       return;
@@ -1080,7 +1331,69 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     toast("info", `已重置扩展状态。${detail}。日志目录可通过 “Git Rebase: Open Logs” 打开。`, 6000);
   }
 
+  /**
+   * Rebinds the panel to another repository discovered from the workspace.
+   *
+   * A switch is not a Git write, but it must not race one: the in-flight
+   * mutation may target the repository being left. Once idle, every
+   * action-visible snapshot is discarded before the new one is read, then the
+   * choice is persisted so a reload returns here.
+   *
+   * A paused rewrite does NOT block a switch. Browsing another repository
+   * mid-rebase is legitimate; isolation is enforced by keying the pending
+   * record to its repository, so Continue/Abort can only ever see the record
+   * for the current root (see `pendingRewrites`).
+   */
+  private async selectRepository(root: unknown): Promise<void> {
+    if (typeof root !== "string" || !root) {
+      this.log("repository", "忽略无效的仓库选择消息。");
+      return;
+    }
+    const entry = findRepository(this.repositories, root);
+    if (!entry) {
+      this.log("repository", `忽略未知仓库选择 ${root}。`);
+      const message = "该仓库已不在当前工作区，已保留当前仓库。";
+      this.post({ type: "inlineToast", level: "warn", message, duration: 4000 });
+      this.post({ type: "selectionRejected", message, duration: 4000 });
+      await this.refresh();
+      return;
+    }
+    if (this.root === entry.root) return;
+    if (this.mutations.isBusy()) {
+      const message = "有 Git 操作正在进行，完成后再切换仓库。";
+      // The inline toast is the visible surface; `selectionRejected` lets the
+      // webview clear its pending request and speak the reason. Announcing from
+      // the host, rather than from the change handler, keeps the message tied to
+      // the host's actual decision.
+      this.post({ type: "inlineToast", level: "warn", message, duration: 4000 });
+      this.post({ type: "selectionRejected", message, duration: 4000 });
+      return;
+    }
+    const previousRoot = this.root ?? this.selectedRepository;
+    // Invalidate any refresh already running against the old repository before
+    // its snapshot can overwrite the new selection.
+    this.refreshGeneration += 1;
+    this.forgetRepository(previousRoot);
+    if (previousRoot && previousRoot !== entry.root) this.compose.close();
+    this.selectedRepository = entry.root;
+    // Bind mutations to the new root before the refresh finishes: handlers use
+    // `this.root!`, and the cleared snapshot already rejects old commit hashes.
+    this.root = entry.root;
+    this.log("repository", `切换仓库 ${previousRoot ?? "（未选择）"} → ${entry.root}（${entry.label}）`);
+    // The in-memory binding above is already authoritative; a failed write
+    // must not undo it. `force` makes an explicit switch retry a root whose
+    // automatic write already failed.
+    await this.persistSelectedRepository(entry.root, true);
+    await this.refresh();
+  }
+
   private async handleMessage(m: FromWebview): Promise<void> {
+    // Repository selection is not tied to the current cwd: the whole point is
+    // to replace it when folder 0 is not the repository the user wants.
+    if (m.type === "selectRepository") {
+      await this.selectRepository(m.root);
+      return;
+    }
     const cwd = this.cwd();
     // Worktree actions identify a path instead of a commit and revalidate that
     // path against a fresh porcelain status read in their own handlers.
@@ -1448,9 +1761,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
             if (!this.getPendingStash(this.root!)) {
               await this.recoverPendingExtract(cwd!, this.root!);
             }
-            if (r.ok && this.pendingRewrite) {
-              const pending = this.pendingRewrite;
-              this.pendingRewrite = undefined;
+            // Only the pause recorded for THIS repository may complete its Undo
+            // checkpoint. A paused rewrite from another repository must not be
+            // consumed here (that completed A's record with B's tip).
+            const pending = r.ok ? this.takePendingRewrite(this.root!) : undefined;
+            if (pending) {
               const newTip = await this.headTip(cwd!);
               if (pending.oldTip !== newTip) {
                 await this.reportRewrite(
@@ -1463,7 +1778,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
                 );
               } else {
                 if (pending.undoRecord) await this.undo.mark(pending.undoRecord, "aborted");
-              this.log("rebase", `${pending.operation} 未改变 HEAD；未报告历史改写。`);
+                this.log("rebase", `${pending.operation} 未改变 HEAD；未报告历史改写。`);
               }
             }
           }
@@ -1480,8 +1795,11 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
             return;
           }
           await abortRebase(cwd!);
-          if (this.pendingRewrite?.undoRecord) await this.undo.mark(this.pendingRewrite.undoRecord, "aborted");
-          this.pendingRewrite = undefined;
+          // As with Continue, only this repository's pause may be retired. A
+          // paused rewrite in another repository loses neither its Undo record
+          // nor its pause when this repository aborts.
+          const abortedPause = this.takePendingRewrite(this.root!);
+          if (abortedPause?.undoRecord) await this.undo.mark(abortedPause.undoRecord, "aborted");
           // Abort has ended the rebase; publish before recovery runs, for the
           // same reason as Continue above.
           await this.tryRefreshReadOnly("abort");
@@ -1701,11 +2019,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
     if (appendRestored && !this.getPendingStash(this.root!)) {
       await this.recoverPendingExtract(cwd, this.root!);
     }
-    const pending = this.pendingRewrite;
+    const pending = this.takePendingRewrite(this.root!);
     if (!pending) {
       return;
     }
-    this.pendingRewrite = undefined;
     const newTip = await this.headTip(cwd);
     if (pending.oldTip !== newTip) {
       await this.reportRewrite(
@@ -2977,13 +3294,14 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       }
       await this.undo.mark(undoRecord, "aborted");
     } else if (outcome.stopped) {
-      this.pendingRewrite = {
+      this.setPendingRewrite({
+        repository: root,
         operation: plan.operation ?? "变基",
         oldTip,
         affectedCount: plan.affectedCount ?? plan.items.length,
         base: onto,
         undoRecord,
-      };
+      });
       // Keep the pending stash; it is applied on Continue/Abort, never popped,
       // so the recovery copy outlives the restore. Only mention the stash when
       // we actually created one.
@@ -3152,13 +3470,14 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         );
       }
 
-      this.pendingRewrite = {
+      this.setPendingRewrite({
+        repository: this.root!,
         operation: "追加暂存区",
         oldTip,
         affectedCount: this.commits.length,
         base: onto,
         undoRecord,
-      };
+      });
 
       // The amend consumed the index. If the user also had worktree-only
       // changes, move only those aside before Git replays following commits.
@@ -3179,8 +3498,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       if (!appendRestored) {
         throw new Error("恢复追加前的工作区改动失败；请检查提示后手动恢复 stash。");
       }
-      const pending = this.pendingRewrite;
-      this.pendingRewrite = undefined;
+      const pending = this.takePendingRewrite(this.root!);
       if (pending) {
         const warned = await this.reportRewrite(
           cwd,
@@ -3222,7 +3540,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         }
       } else if (!restoredForAmend) {
         await this.restoreAppendSnapshot(cwd, changeStash);
-        this.pendingRewrite = undefined;
+        this.clearPendingRewrite(this.root);
       }
       if (undoRecord) await this.undo.mark(undoRecord, "aborted");
       throw e;
@@ -3417,13 +3735,14 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
       // From here the rebase is paused at the target. Persist the rewrite
       // context so Abort can retire the Undo record and the pending extract
       // record can be recovered after a reload.
-      this.pendingRewrite = {
+      this.setPendingRewrite({
+        repository: root,
         operation: action,
         oldTip: beforeTip,
         affectedCount: items.length,
         base: onto,
         undoRecord,
-      };
+      });
       const stoppedAt = await rebaseStoppedSha(cwd);
       if (stoppedAt !== hash) {
         throw new Error("目标 commit 未停靠，已取消代码回退；请 Abort 恢复原历史。");
@@ -3516,8 +3835,7 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         extractName = await this.stashNameBySha(cwd, changeStash);
       }
 
-      const pending = this.pendingRewrite;
-      this.pendingRewrite = undefined;
+      const pending = this.takePendingRewrite(root);
       if (pending) {
         const warned = await this.reportRewrite(
           cwd,
@@ -3562,10 +3880,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
         const newTip = await this.headTip(cwd);
         if (newTip === beforeTip) {
           if (undoRecord) await this.undo.mark(undoRecord, "aborted");
-          this.pendingRewrite = undefined;
-        } else if (this.pendingRewrite) {
-          const pending = this.pendingRewrite;
-          this.pendingRewrite = undefined;
+          this.clearPendingRewrite(root);
+        } else if (this.pendingRewriteFor(root)) {
+          const pending = this.takePendingRewrite(root)!;
           try {
             await this.reportRewrite(
               cwd,
@@ -4465,6 +4782,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
 <title>Git Rebase</title>
 </head>
 <body>
+<div id="repository-bar" class="repository-bar hidden">
+  <label for="repository-select">仓库</label>
+  <select id="repository-select" aria-label="选择 Git 仓库"></select>
+</div>
 <div id="banner" class="banner hidden" role="status" aria-live="polite"></div>
 <div id="context" class="branch-context hidden"><span id="context-text"></span><div id="inline-toast" class="inline-toast hidden" role="status" aria-live="polite"></div></div>
 <div id="changes" class="changes hidden"></div>

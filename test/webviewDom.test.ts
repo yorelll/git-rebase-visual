@@ -54,6 +54,7 @@ function createHarness(): Harness {
   // #direction below or inside the list — the very shift this row exists to
   // prevent.
   const dom = new JSDOM(`<!doctype html><body>
+    <div id="repository-bar" class="hidden"><label for="repository-select">仓库</label><select id="repository-select" aria-label="选择 Git 仓库"></select></div>
     <div id="banner"></div><div id="context"></div>
     <span id="context-text"></span><div id="inline-toast"></div>
     <div id="changes"></div><div id="direction" class="hidden"></div><div id="list"></div>
@@ -945,14 +946,14 @@ test("locked run summary is compact and removes the expanded long rail", () => {
   try {
     const next = state([a, b, c], 3);
     const commits = next.commits as Array<Record<string, unknown>>;
-    commits.forEach((commit, index) => { commit.locked = true; commit.author = ["lawrence_lv", "sally_peng", "yucheng_xiang"][index]; });
+    commits.forEach((commit, index) => { commit.locked = true; commit.author = ["alice", "bob", "carol"][index]; });
     Object.assign(next, { collapseLockedRuns: true });
     view.postState(next);
     const run = view.dom.window.document.querySelector(".locked-run") as HTMLDetailsElement;
     const summary = run.querySelector("summary")!;
-    assert.match(summary.textContent ?? "", /^🔒 3 个已锁定 commit · 不会被推送 · lawrence_lv 1 \/ sally_peng 1 \/ yucheng_xiang 1$/);
+    assert.match(summary.textContent ?? "", /^🔒 3 个已锁定 commit · 不会被推送 · alice 1 \/ bob 1 \/ carol 1$/);
     assert.doesNotMatch(summary.textContent ?? "", /[a-f0-9]{8}/i);
-    assert.match(summary.getAttribute("aria-label") ?? "", /lawrence_lv/);
+    assert.match(summary.getAttribute("aria-label") ?? "", /alice/);
     run.open = true;
     assert.equal(run.hasAttribute("open"), true, "CSS removes the long rail only while expanded");
   } finally {
@@ -965,14 +966,14 @@ test("a locked run holding a not-yet-replayed commit says so after the author li
   try {
     const next = state([a, b, c], 5);
     const commits = next.commits as Array<Record<string, unknown>>;
-    commits.forEach((commit, index) => { commit.locked = true; commit.author = ["lawrence_lv", "sally_peng", "yucheng_xiang"][index]; });
+    commits.forEach((commit, index) => { commit.locked = true; commit.author = ["alice", "bob", "carol"][index]; });
     // `b` is pending: Git has not replayed it yet, so the run must not look stable.
     Object.assign(next, { collapseLockedRuns: true, pendingHashes: [b] });
     view.postState(next);
     const summary = (view.dom.window.document.querySelector(".locked-run summary"))!;
     assert.match(
       summary.textContent ?? "",
-      /^🔒 3 个已锁定 commit · 不会被推送 · lawrence_lv 1 \/ sally_peng 1 \/ yucheng_xiang 1 · 含待重放 commit$/,
+      /^🔒 3 个已锁定 commit · 不会被推送 · alice 1 \/ bob 1 \/ carol 1 · 含待重放 commit$/,
       "the replay suffix follows the authors, separated by the same dot"
     );
     // The accessible name must carry the same fact; the row labels already say
@@ -2269,6 +2270,145 @@ test("the expanded changes list is labelled for what it actually shows", () => {
     assert.equal(summary.textContent, "查看改动文件", "the visible label describes the file list");
     assert.equal(summary.getAttribute("title"), "查看改动文件", "the pointer tooltip uses the same label");
     assert.equal(summary.getAttribute("aria-label"), "查看改动文件", "the accessible name uses the same label");
+  } finally {
+    view.close();
+  }
+});
+
+test("the repository switcher lists every repo, marks the host selection, and posts the chosen root", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    const rootA = "/work/alpha";
+    const rootB = "/work/beta";
+    view.postState({
+      ...state([a], 1),
+      repositories: [
+        { root: rootA, label: "alpha", title: rootA },
+        { root: rootB, label: "beta", title: rootB },
+      ],
+      selectedRepository: rootB,
+      workspaceFolderCount: 2,
+    });
+
+    const bar = doc.getElementById("repository-bar")!;
+    const select = doc.getElementById("repository-select") as HTMLSelectElement;
+    assert.equal(bar.classList.contains("hidden"), false, "multiple repos show the switcher");
+    assert.equal(select.tagName, "SELECT", "a native select keeps keyboard support");
+    assert.equal(select.getAttribute("aria-label"), "选择 Git 仓库");
+    assert.deepEqual([...select.options].map((option) => option.textContent), ["alpha", "beta"]);
+    assert.deepEqual([...select.options].map((option) => option.value), [rootA, rootB]);
+    assert.deepEqual([...select.options].map((option) => option.title), [rootA, rootB]);
+    assert.equal(select.value, rootB, "the host's persisted selection is shown");
+
+    select.value = rootA;
+    select.dispatchEvent(new view.dom.window.Event("change", { bubbles: true }));
+    const posted = view.messages.filter((message) => message.type === "selectRepository");
+    assert.equal(posted.length, 1, "one switch posts one message");
+    assert.equal(posted[0].root, rootA);
+    assert.equal(posted[0].source, "webview:ui");
+
+    // A selection echo must update the native control without rebuilding it.
+    const optionB = select.options[1];
+    view.postState({
+      ...state([a], 1),
+      repositories: [
+        { root: rootA, label: "alpha", title: rootA },
+        { root: rootB, label: "beta", title: rootB },
+      ],
+      selectedRepository: rootB,
+      workspaceFolderCount: 2,
+    });
+    assert.equal(select.options[1], optionB, "the option nodes survive a selection-only state");
+    assert.equal(select.value, rootB);
+  } finally {
+    view.close();
+  }
+});
+
+test("the switch is announced only after the host echo, and a rejection is announced", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    const select = doc.getElementById("repository-select") as HTMLSelectElement;
+    const live = doc.getElementById("live")!;
+    const rootA = "/work/alpha";
+    const rootB = "/work/beta";
+    const repositories = [
+      { root: rootA, label: "alpha", title: rootA },
+      { root: rootB, label: "beta", title: rootB },
+    ];
+    view.postState({
+      ...state([a], 1),
+      repositories,
+      selectedRepository: rootB,
+      workspaceFolderCount: 2,
+    });
+    assert.equal(live.textContent, "", "the first state is not announced as a switch");
+
+    // The user moves the native control: this is an intent, not a confirmed
+    // switch, so nothing is spoken until the host echoes the new selection.
+    select.value = rootA;
+    select.dispatchEvent(new view.dom.window.Event("change", { bubbles: true }));
+    assert.equal(view.messages.filter((message) => message.type === "selectRepository").length, 1);
+    assert.equal(live.textContent, "", "no success announcement before host acceptance");
+
+    view.postState({
+      ...state([a], 1),
+      repositories,
+      selectedRepository: rootA,
+      workspaceFolderCount: 2,
+    });
+    assert.match(live.textContent, /已切换到仓库 alpha/);
+
+    // A busy rejection is visible and announced exactly once: the host sends
+    // the visible `inlineToast` (itself a polite live region) and then
+    // `selectionRejected`, which only resets the control. Copying the reason
+    // into `#live` as well would make a screen reader speak it twice.
+    const toast = doc.getElementById("inline-toast")!;
+    const rejection = "有 Git 操作正在进行，完成后再切换仓库。";
+    select.value = rootB;
+    select.dispatchEvent(new view.dom.window.Event("change", { bubbles: true }));
+    view.dom.window.dispatchEvent(new view.dom.window.MessageEvent("message", {
+      data: { type: "inlineToast", level: "warn", message: rejection, duration: 4000 },
+    }));
+    view.dom.window.dispatchEvent(new view.dom.window.MessageEvent("message", {
+      data: { type: "selectionRejected", message: rejection, duration: 4000 },
+    }));
+    assert.equal(toast.textContent, rejection, "the visible toast carries the rejection");
+    assert.equal(toast.classList.contains("hidden"), false, "the rejection toast is visible");
+    assert.doesNotMatch(live.textContent, /正在进行/, "#live does not repeat the toast text");
+    const announcementSurfaces = [live, toast];
+    assert.equal(
+      announcementSurfaces.filter((element) => (element.textContent ?? "").includes("正在进行")).length,
+      1,
+      "exactly one live region carries the rejection"
+    );
+    assert.equal(select.value, rootA, "the rejected selection is not left on screen");
+  } finally {
+    view.close();
+  }
+});
+
+test("the repository bar stays hidden when there is no choice, but appears for several folders", () => {
+  const view = createHarness();
+  try {
+    const bar = view.dom.window.document.getElementById("repository-bar")!;
+    view.postState({
+      ...state([a], 1),
+      repositories: [{ root: "/work/only", label: "only", title: "/work/only" }],
+      selectedRepository: "/work/only",
+      workspaceFolderCount: 1,
+    });
+    assert.equal(bar.classList.contains("hidden"), true, "one folder and one repo need no switcher");
+
+    view.postState({
+      ...state([a], 2),
+      repositories: [{ root: "/work/only", label: "only + sub", title: "/work/only" }],
+      selectedRepository: "/work/only",
+      workspaceFolderCount: 2,
+    });
+    assert.equal(bar.classList.contains("hidden"), false, "two folders are worth surfacing even when they share a repo");
   } finally {
     view.close();
   }

@@ -16,6 +16,8 @@
     setState: (value) => rawVsCode.setState(value),
   };
   const listEl = document.getElementById("list");
+  const repositoryBarEl = document.getElementById("repository-bar");
+  const repositorySelectEl = document.getElementById("repository-select");
   const bannerEl = document.getElementById("banner");
   const contextEl = document.getElementById("context");
   const contextTextEl = document.getElementById("context-text");
@@ -272,13 +274,76 @@
     search.setSelectionRange(searchFocus.start ?? search.value.length, searchFocus.end ?? search.value.length);
     searchFocus = null;
   }
+  let lastRepositoriesKey = null;
+  // A request is not a confirmed switch. The success announcement waits for the
+  // host to echo `selectedRepository`; a rejection clears the request instead of
+  // announcing a switch that never happened.
+  let requestedRepository = null;
+  // Last host-confirmed selection: the first state is silent, while a host
+  // fallback (for example a removed folder) is still worth announcing.
+  let announcedRepository = null;
+  // The switcher is shown when there is an actual choice to make: several
+  // repositories, or several workspace folders where one resolved and the
+  // others did not. Rebuild its options only when the repositories change; a
+  // 1.5s poll or a selection echo must not replace the focused native select.
+  function renderRepositories() {
+    if (!repositoryBarEl || !repositorySelectEl) return;
+    const repositories = Array.isArray(state.repositories) ? state.repositories : [];
+    const show = repositories.length > 1 || (repositories.length > 0 && (state.workspaceFolderCount || 0) > 1);
+    if (!show) {
+      repositoryBarEl.classList.add("hidden");
+      lastRepositoriesKey = null;
+      return;
+    }
+    repositoryBarEl.classList.remove("hidden");
+    const key = JSON.stringify(repositories.map((repo) => [repo.root, repo.label]));
+    if (key !== lastRepositoriesKey) {
+      const hadFocus = document.activeElement === repositorySelectEl;
+      repositorySelectEl.innerHTML = "";
+      for (const repo of repositories) {
+        const option = document.createElement("option");
+        option.value = repo.root;
+        option.textContent = repo.label || repo.root;
+        option.title = repo.title || repo.root;
+        repositorySelectEl.appendChild(option);
+      }
+      lastRepositoriesKey = key;
+      if (hadFocus) repositorySelectEl.focus();
+    }
+    const selected = state.selectedRepository;
+    if (selected && repositories.some((repo) => repo.root === selected) && repositorySelectEl.value !== selected) {
+      repositorySelectEl.value = selected;
+    }
+  }
+  function repositoryLabel(root) {
+    const repositories = Array.isArray(state.repositories) ? state.repositories : [];
+    const found = repositories.find((repo) => repo.root === root);
+    return found?.label || root;
+  }
+  // Speak a selection only when the host's echo confirms it. The change handler
+  // posts an intent; this is the point where a switch actually happened (or was
+  // replaced by the host's current selection).
+  function announceRepositorySelection() {
+    const selected = state.selectedRepository;
+    if (!selected) return;
+    const label = repositoryLabel(selected);
+    if (requestedRepository !== null) {
+      announce(selected === requestedRepository
+        ? `已切换到仓库 ${label}`
+        : `切换未完成：当前仓库为 ${label}`);
+      requestedRepository = null;
+    } else if (announcedRepository !== null && selected !== announcedRepository) {
+      announce(`当前仓库已切换为 ${label}`);
+    }
+    announcedRepository = selected;
+  }
   function render() {
     captureSearchFocus();
     // Banner changes and the list rebuild both destroy focus. Capture once here
     // so a focus target in an earlier region survives every later region; the
     // per-region rebuilds also restore on their own for direct calls.
     const focus = captureFocusIdentity();
-    renderBanner(); renderContext(); renderChanges(); renderList(); restoreSearchFocus();
+    renderRepositories(); renderBanner(); renderContext(); renderChanges(); renderList(); restoreSearchFocus();
     restoreFocusIdentity(focus);
   }
   function renderContext() {
@@ -1122,10 +1187,20 @@
   // hold. The signature guard is what makes an identical 1.5s poll a no-op.
   function applyStateMessage(next) {
     const signature = stateSignature(next);
-    if (signature !== null && signature === lastStateSignature) return;
+    if (signature !== null && signature === lastStateSignature) {
+      // A poll can repeat the identical frame while the local select shows a
+      // requested-but-not-yet-accepted switch (for example a busy rejection).
+      // The selection is DOM-local state, so reconcile it even when the rest of
+      // the frame is unchanged.
+      state = next;
+      renderRepositories();
+      announceRepositorySelection();
+      return;
+    }
     lastStateSignature = signature;
     state = next;
     render();
+    announceRepositorySelection();
   }
   function applyPointerDeferredState() {
     if (!pointerDeferredState) return;
@@ -1157,6 +1232,7 @@
     lastStateSignature = stateSignature(state);
     deferredState = null;
     render();
+    announceRepositorySelection();
   }
   function endDrag(clear = true, applyDeferred = true) {
     document.querySelectorAll(".commit.dragging").forEach((row) => row.classList.remove("dragging"));
@@ -1389,6 +1465,15 @@
   window.addEventListener("pointerup", () => { if (pointerDownInChanges) setTimeout(flushPointerHold, 0); }, true);
   window.addEventListener("pointercancel", flushPointerHold, true);
   window.addEventListener("blur", flushPointerHold);
+  repositorySelectEl?.addEventListener("change", () => {
+    const root = repositorySelectEl.value;
+    if (!root) return;
+    // Intent only. The host may reject the switch (a mutation owns the lock) or
+    // map it to a different repository (the folder disappeared); the echo in
+    // `applyStateMessage` decides what is announced.
+    requestedRepository = root;
+    vscode.postMessage({ type: "selectRepository", root });
+  });
   window.addEventListener("message", (event) => {
     const m = event.data;
     if (m.type === "state") {
@@ -1415,6 +1500,15 @@
       renderBanner();
     } else if (m.type === "detail") showDetail(m);
     else if (m.type === "inlineToast") showInlineToast(m.message, m.duration);
+    else if (m.type === "selectionRejected") {
+      // No switch happened: clear the request and put the native control back on
+      // the host's selection immediately instead of waiting for the next 1.5 s
+      // poll. The visible `inlineToast` that accompanies this message is itself a
+      // polite live region, so it is the single announcement; copying the same
+      // text into `#live` would make a screen reader speak it twice.
+      requestedRepository = null;
+      renderRepositories();
+    }
     else if (m.type === "closeMenu") closeMenu({ restoreFocus: false });
   });
   // Expose only a narrow trace hook for non-browser regression harnesses. It is

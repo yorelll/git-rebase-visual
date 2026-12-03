@@ -15,7 +15,15 @@ export interface StubState {
   /** Every `workspaceState`/`globalState` write, for record assertions. */
   mementoWrites: { key: string; value: unknown }[];
   outputLines: string[];
-  workspaceFolders: { uri: { fsPath: string } }[] | undefined;
+  workspaceFolders: { uri: { fsPath: string }; name?: string }[] | undefined;
+  /** Optional active editor used by repository-selection tests. */
+  activeTextEditor?: { document: { uri: { fsPath: string; scheme?: string } } };
+  /**
+   * Runs before a memento write is applied. A rejection models a failed
+   * `workspaceState.update`; awaiting a deferred promise models a write that
+   * lands only after a poll has already read the old value.
+   */
+  mementoUpdateHook?: (key: string, value: unknown) => void | Promise<void>;
   /** Value returned by showWarningMessage/showInformationMessage. */
   choice?: string;
   /**
@@ -58,6 +66,9 @@ function memoryMemento() {
     get: <T>(key: string, fallback?: T): T | undefined =>
       (data.has(key) ? (data.get(key) as T) : fallback),
     update: async (key: string, value: unknown) => {
+      // The hook decides when (or whether) the value is applied, so a test can
+      // reproduce a rejected or lagging `workspaceState.update`.
+      if (stub.mementoUpdateHook) await stub.mementoUpdateHook(key, value);
       data.set(key, value);
       stub.mementoWrites.push({ key, value });
     },
@@ -91,6 +102,15 @@ const vscodeStub = {
   ViewColumn: { One: 1, Two: 2, Active: -1 },
   Uri: {
     file: (p: string) => ({ fsPath: p, scheme: "file", path: p, with: () => vscodeStub.Uri.file(p) }),
+    /**
+     * Minimal `Uri.from` so a test can express a non-`file` scheme. Real VS
+     * Code uses this for remote (`vscode-remote`) and virtual (`vscode-vfs`)
+     * documents, which `Uri.file` can never produce.
+     */
+    from: (parts: { scheme: string; path?: string; fsPath?: string }) => {
+      const value = parts.fsPath ?? parts.path ?? "";
+      return { fsPath: value, scheme: parts.scheme, path: parts.path ?? value };
+    },
     joinPath: (base: any, ...parts: string[]) => ({ fsPath: [base.fsPath, ...parts].join("/"), scheme: "file", path: [base.path, ...parts].join("/") }),
     parse: (value: string) => ({ fsPath: value, scheme: "file", path: value }),
   },
@@ -112,6 +132,9 @@ const vscodeStub = {
     openExternal: async () => true,
   },
   window: {
+    get activeTextEditor() {
+      return stub.activeTextEditor;
+    },
     createOutputChannel: () => ({
       appendLine: (line: string) => stub.outputLines.push(line),
       append: (line: string) => stub.outputLines.push(line),
@@ -169,6 +192,7 @@ const vscodeStub = {
     onDidDeleteFiles: () => disposable(),
     onDidRenameFiles: () => disposable(),
     onDidSaveTextDocument: () => disposable(),
+    onDidChangeWorkspaceFolders: () => disposable(),
     openTextDocument: async () => ({ getText: () => "" }),
     asRelativePath: (value: string) => value,
     fs: { readFile: async () => Buffer.from(""), writeFile: async () => undefined },
@@ -199,6 +223,8 @@ export function resetStub(): void {
   stub.mementoWrites.length = 0;
   stub.outputLines.length = 0;
   stub.workspaceFolders = undefined;
+  stub.activeTextEditor = undefined;
+  stub.mementoUpdateHook = undefined;
   stub.choice = undefined;
   stub.config = {};
   stub.quickPick = undefined;
