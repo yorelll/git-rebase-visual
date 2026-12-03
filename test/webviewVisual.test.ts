@@ -343,6 +343,74 @@ test("the clear control is a compact icon and the state lane uses the UI font", 
   assert.equal(declaration(".change-file .file-state", "opacity"), undefined, "the badge is not dimmed");
 });
 
+// ------------------------------------------------- changes list/tree toggle
+test("the changes view toggle is transparent at rest but always clickable", () => {
+  assert.equal(declaration(".changes-more-wrap", "position"), "relative", "the wrapper anchors the title-row toggle");
+  assert.equal(declaration(".changes-view-toggle", "position"), "absolute", "the toggle is out of the summary flow");
+  assert.equal(declaration(".changes-view-toggle", "right"), "0", "it sits at the right end of the title row");
+  assert.equal(declaration(".changes-more > summary", "padding-right"), "24px", "the title reserves the toggle's corner");
+
+  assert.equal(declaration(".changes-view-toggle", "opacity"), "0", "the toggle is hidden at rest");
+  assert.equal(declaration(".changes-view-toggle", "visibility"), undefined, "it is not removed from hit testing");
+  assert.equal(declaration(".changes-view-toggle", "pointer-events"), undefined, "a cold press still reaches the hidden button");
+
+  assert.equal(declaration(".changes-more-wrap:hover > .changes-view-toggle", "opacity"), "1", "hovering the region reveals it");
+  assert.equal(declaration(".changes-more-wrap:focus-within > .changes-view-toggle", "opacity"), "1", "keyboard focus inside reveals it");
+  assert.equal(declaration(".changes-view-toggle:focus", "opacity"), "1", "the focused toggle itself stays visible");
+
+  assert.match(
+    declaration(".changes-view-toggle", "color") ?? "",
+    /--vscode-icon-foreground/,
+    "the icon uses the icon token, paired with its own background"
+  );
+  assert.match(
+    declaration(".changes-view-toggle:focus-visible", "outline") ?? "",
+    /--vscode-focusBorder/,
+    "the focus ring is the themed focus token"
+  );
+});
+
+test("tree rows indent by one variable and truncate inside a 260px sidebar", () => {
+  // One custom property per row, not nested container padding: the latter grows
+  // with depth and eventually pushes the row past the sidebar width.
+  assert.equal(declaration(".change-file", "padding"), "3px 5px 3px calc(5px + var(--change-depth, 0) * 14px)");
+  // 5px padding + the 2px border the file rows draw keeps the arrow aligned
+  // with the file badge without a disconnected directory-only vertical bar.
+  assert.equal(declaration(".change-dir", "padding"), "3px 5px 3px calc(7px + var(--change-depth, 0) * 14px)");
+  assert.equal(declaration(".change-dir", "border-left"), undefined, "directory rows do not draw a row-box-edge vertical bar");
+  assert.equal(declaration(".change-dir", "font-size"), "13px", "directory rows use the file-name size, not the old 11.5px");
+  assert.equal(declaration(".change-dir-children", "padding"), undefined, "directory containers add no nested indentation");
+
+  // The overflow invariants that keep a deep tree inside 260px: a zero
+  // min-width lets the flex children shrink, and both name spans truncate.
+  assert.equal(declaration(".change-tree", "min-width"), "0");
+  assert.equal(declaration(".change-file", "min-width"), "0");
+  assert.equal(declaration(".change-dir", "min-width"), "0");
+  assert.equal(declaration(".change-dir", "box-sizing"), "border-box", "100% width includes the indent padding");
+  assert.equal(declaration(".change-dir", "width"), "100%");
+  assert.equal(declaration(".change-dir .dir-name", "min-width"), "0");
+  assert.equal(declaration(".change-dir .dir-name", "overflow"), "hidden");
+  assert.equal(declaration(".change-dir .dir-name", "text-overflow"), "ellipsis");
+  assert.equal(declaration(".change-file .file-name", "text-overflow"), "ellipsis");
+
+  // The arrow occupies the same 13px slot as `.file-state`; with the shared 6px
+  // gap, directory and file names start on the same column at every depth.
+  assert.equal(declaration(".change-dir", "gap"), "6px");
+  assert.equal(declaration(".change-dir .dir-arrow", "flex"), "0 0 13px");
+  assert.equal(declaration(".change-dir .dir-arrow", "width"), "13px");
+  assert.equal(declaration(".change-dir .dir-arrow", "height"), "13px");
+  assert.equal(declaration(".change-dir .dir-arrow", "display"), "flex");
+  assert.equal(declaration(".change-dir .dir-arrow", "align-items"), "center");
+  assert.equal(declaration(".change-dir .dir-arrow", "justify-content"), "center");
+  assert.equal(declaration(".change-dir .dir-arrow::before", "border-top"), "5px solid currentColor", "the triangle is centred inside the slot");
+
+  // The arrow rotates instantly: no transition, so there is no motion for
+  // prefers-reduced-motion to suppress, and no per-rebuild entrance animation.
+  assert.equal(declaration('.change-dir[aria-expanded="false"] .dir-arrow', "transform"), "rotate(-90deg)");
+  assert.equal(declaration(".change-dir .dir-arrow", "transition"), undefined);
+  assert.equal(declaration(".change-dir-children[hidden]", "display"), "none", "a collapsed group is not painted");
+});
+
 // --------------------------------------------------------- batch E4: in-field
 test("the clear icon is positioned inside the search field", () => {
   // The wrapper takes over the input's flex slot, so the controls row keeps its

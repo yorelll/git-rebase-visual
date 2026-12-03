@@ -20,6 +20,8 @@ interface Harness {
   messages: any[];
   postState(state: Record<string, unknown>): void;
   row(id: string): HTMLElement;
+  /** The last value the webview persisted through `vscode.setState`. */
+  uiState(): Record<string, unknown> | undefined;
   close(): void;
 }
 
@@ -47,7 +49,7 @@ function state(commits: string[], revision: number): Record<string, unknown> {
   };
 }
 
-function createHarness(): Harness {
+function createHarness(persistedState?: Record<string, unknown>): Harness {
   // Keep the fixture's element order identical to the real template
   // (src/ui/rebaseViewProvider.ts): #changes → #direction → #list. An older
   // fixture put #list first, so it could not catch a regression that moved
@@ -62,11 +64,14 @@ function createHarness(): Harness {
   </body>`, { runScripts: "outside-only", url: "https://webview.test/" });
   const messages: any[] = [];
   const { window } = dom;
+  // Persisted UI state is a real survival path (view mode, collapsed dirs), so
+  // the harness keeps it instead of discarding every setState call.
+  let uiState = persistedState;
   Object.defineProperty(window, "acquireVsCodeApi", {
     value: () => ({
       postMessage: (message: unknown) => { messages.push(message); return true; },
-      getState: () => undefined,
-      setState: () => undefined,
+      getState: () => uiState,
+      setState: (value: Record<string, unknown>) => { uiState = JSON.parse(JSON.stringify(value)); },
     }),
   });
   Object.defineProperty(window, "confirm", { value: () => true });
@@ -87,6 +92,7 @@ function createHarness(): Harness {
       assert.ok(row, `commit row ${id} exists`);
       return row as HTMLElement;
     },
+    uiState() { return uiState; },
     close() { window.close(); },
   };
 }
@@ -534,6 +540,356 @@ test("actual webview worktree rows expose paths at rest and route file and secti
   }
 });
 
+// ------------------------------------------------------- changes view modes
+const viewToggle = (doc: Document) =>
+  doc.querySelector<HTMLButtonElement>('[data-action="toggle-changes-view"]');
+
+/** A file set that exercises ordering, nesting and both copies of one path. */
+function treeChangesState(): Record<string, unknown> {
+  return {
+    ...state([a], 12),
+    // The collapse key is repository-scoped; a named root makes the persistence
+    // assertion test the real identity rather than the empty-prefix fallback.
+    selectedRepository: "/work/alpha",
+    hasStaged: true,
+    hasUnstaged: true,
+    stagedCount: 6,
+    unstagedCount: 4,
+    changes: [
+      { path: "src/z.ts", staged: true, unstaged: false, indexKind: "modify", conflicted: false },
+      { path: "src/a.ts", staged: true, unstaged: false, indexKind: "modify", conflicted: false },
+      { path: "src/sub/b.ts", staged: true, unstaged: false, indexKind: "modify", conflicted: false },
+      { path: "docs/readme.md", staged: true, unstaged: false, indexKind: "modify", conflicted: false },
+      { path: "docs/file2.md", staged: true, unstaged: false, indexKind: "modify", conflicted: false },
+      { path: "docs/file10.md", staged: true, unstaged: false, indexKind: "modify", conflicted: false },
+      { path: "src/z.ts", staged: false, unstaged: true, worktreeKind: "modify", conflicted: false },
+      { path: "alpha.ts", staged: false, unstaged: true, worktreeKind: "untracked", conflicted: false },
+      { path: "src/conflict.ts", staged: false, unstaged: true, worktreeKind: "unmerged", conflicted: true },
+      { path: "docs/readme.md", staged: false, unstaged: true, worktreeKind: "modify", conflicted: false },
+    ],
+  };
+}
+
+function groupTree(doc: Document, title: string): HTMLElement {
+  const header = [...doc.querySelectorAll(".file-group-header")]
+    .find((candidate) => candidate.querySelector(".file-group-label")?.textContent?.startsWith(title));
+  assert.ok(header, `${title} header exists`);
+  const tree = header!.nextElementSibling as HTMLElement;
+  assert.equal(tree.className, "change-tree", `${title} renders its own tree`);
+  return tree;
+}
+
+/** Direct rows only: the group container after each directory is not a row. */
+function directTreeRows(tree: HTMLElement): string[] {
+  return [...tree.children]
+    .filter((child) => !child.classList.contains("change-dir-children"))
+    .map((child) => child.classList.contains("change-dir")
+      ? `dir:${child.querySelector(".dir-name")?.textContent}`
+      : `file:${child.querySelector(".file-name")?.textContent}`);
+}
+
+function directory(doc: Document, title: string, path: string): HTMLButtonElement {
+  const row = [...groupTree(doc, title).querySelectorAll<HTMLButtonElement>(".change-dir")]
+    .find((candidate) => candidate.dataset.dirKey === path);
+  assert.ok(row, `directory ${path} exists under ${title}`);
+  return row!;
+}
+
+function directoryGroup(doc: Document, row: HTMLButtonElement): HTMLElement {
+  const group = doc.getElementById(row.getAttribute("aria-controls") ?? "");
+  assert.ok(group, "the directory names its group");
+  return group as HTMLElement;
+}
+
+/** Open the section so focusable targets inside it pass `isFocusableTarget`. */
+function openChanges(doc: Document): void {
+  const details = doc.querySelector(".changes-more") as HTMLDetailsElement;
+  details.open = true;
+  details.dispatchEvent(new doc.defaultView!.Event("toggle"));
+}
+
+test("tree mode keeps each side's tree, orders directories first, and sorts numerically", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(treeChangesState());
+    const before = viewToggle(doc);
+    assert.ok(before, "the changes header has a view toggle");
+    assert.equal(before!.closest("summary"), null, "the toggle is not a child of <summary>");
+    assert.equal(before!.getAttribute("aria-label"), "切换到树状显示", "the action names the mode it will enter");
+    assert.equal(before!.querySelector("svg")?.getAttribute("aria-hidden"), "true", "the inline icon is decorative");
+
+    before!.click();
+    const after = viewToggle(doc);
+    assert.notEqual(after, before, "switching modes rebuilds the header");
+    assert.equal(after!.getAttribute("aria-label"), "切换到列表显示", "the same button now offers the other mode");
+    assert.equal(doc.querySelector(".changes-more > summary")?.textContent, "源代码管理");
+
+    const staged = groupTree(doc, "Staged Changes");
+    const unstaged = groupTree(doc, "Changes");
+    assert.deepEqual(directTreeRows(staged), ["dir:docs", "dir:src"], "directories sort before files");
+    assert.deepEqual(directTreeRows(unstaged), ["dir:docs", "dir:src", "file:alpha.ts"], "the two sides build independent trees");
+
+    const docs = directory(doc, "Staged Changes", "docs");
+    assert.deepEqual(
+      directTreeRows(directoryGroup(doc, docs)),
+      ["file:file2.md", "file:file10.md", "file:readme.md"],
+      "numeric ordering puts file2 before file10"
+    );
+    const stagedSrc = directory(doc, "Staged Changes", "src");
+    assert.equal(stagedSrc.getAttribute("aria-expanded"), "true", "directories start expanded");
+    assert.equal(directoryGroup(doc, stagedSrc).hidden, false);
+    assert.equal(stagedSrc.getAttribute("aria-label"), "暂存目录 src", "the side qualifies the accessible directory name");
+    assert.equal(directoryGroup(doc, stagedSrc).getAttribute("aria-label"), "暂存目录 src", "the role=group repeats that name");
+    assert.equal(stagedSrc.textContent, "src", "the visible leaf name stays in the accessible name (label in name)");
+    assert.equal(directory(doc, "Changes", "src").getAttribute("aria-label"), "工作区目录 src", "the other side has a different name");
+    assert.equal(
+      new Set([...doc.querySelectorAll(".change-dir")].map((row) => row.getAttribute("aria-label"))).size,
+      doc.querySelectorAll(".change-dir").length,
+      "no two directory buttons share an accessible name"
+    );
+    const groupIds = [...doc.querySelectorAll<HTMLElement>(".change-dir-children")].map((group) => group.id);
+    assert.ok(groupIds.every(Boolean), "every group has an id");
+    assert.equal(new Set(groupIds).size, groupIds.length, "group ids are unique");
+    for (const row of doc.querySelectorAll(".change-dir")) {
+      const controlled = doc.getElementById(row.getAttribute("aria-controls") ?? "");
+      assert.ok(controlled, `${row.getAttribute("aria-label")}: aria-controls resolves`);
+      assert.equal(controlled!.getAttribute("role"), "group");
+      assert.ok(controlled!.getAttribute("aria-label"), "the controlled group has a non-empty name");
+    }
+    assert.deepEqual(
+      directTreeRows(directoryGroup(doc, stagedSrc)),
+      ["dir:sub", "file:a.ts", "file:z.ts"],
+      "nested directories stay ahead of files at every level"
+    );
+
+    // The same path exists on both sides; collapsing one must not collapse the other.
+    stagedSrc.click();
+    assert.equal(stagedSrc.getAttribute("aria-expanded"), "false");
+    assert.equal(directoryGroup(doc, stagedSrc).hidden, true, "collapsed children are removed from the visible region");
+    const unstagedSrc = directory(doc, "Changes", "src");
+    assert.notEqual(unstagedSrc, stagedSrc, "each side owns its own directory row");
+    assert.equal(unstagedSrc.getAttribute("aria-expanded"), "true");
+    assert.equal(directoryGroup(doc, unstagedSrc).hidden, false);
+
+    const treeFile = [...staged.querySelectorAll<HTMLElement>(".change-file")]
+      .find((row) => row.dataset.path === "src/a.ts")!;
+    assert.equal(treeFile.querySelector(".file-path"), null, "the tree does not repeat the parent path");
+    assert.equal(treeFile.querySelector(".file-name")?.textContent, "a.ts");
+    assert.equal(treeFile.style.getPropertyValue("--change-depth"), "1", "depth comes from the tree level");
+  } finally {
+    view.close();
+  }
+});
+
+test("a collapsed directory is persisted and restored with the tree mode", () => {
+  let saved: Record<string, unknown> | undefined;
+  const first = createHarness();
+  try {
+    const doc = first.dom.window.document;
+    first.postState(treeChangesState());
+    viewToggle(doc)!.click();
+    directory(doc, "Staged Changes", "src").click();
+    saved = first.uiState();
+    assert.equal(saved?.changesViewMode, "tree", "the mode is persisted");
+    assert.deepEqual(
+      saved?.collapsedChangeDirs,
+      ["/work/alpha\u0000staged\u0000src"],
+      "only the collapsed directory is stored, scoped to its repository"
+    );
+  } finally {
+    first.close();
+  }
+
+  const second = createHarness(saved);
+  try {
+    const doc = second.dom.window.document;
+    second.postState(treeChangesState());
+    assert.ok(doc.querySelector(".change-tree"), "the second webview opens directly in tree mode");
+    const src = directory(doc, "Staged Changes", "src");
+    assert.equal(src.getAttribute("aria-expanded"), "false", "the collapsed state survived");
+    const group = directoryGroup(doc, src);
+    assert.equal(group.hidden, true);
+    assert.ok(
+      [...group.querySelectorAll(".change-file")].every((row) => row.closest("[hidden]") === group),
+      "every descendant stays inside the hidden group"
+    );
+    src.click();
+    assert.equal(src.getAttribute("aria-expanded"), "true", "expanding removes the persisted key");
+    assert.deepEqual(second.uiState()?.collapsedChangeDirs, []);
+  } finally {
+    second.close();
+  }
+});
+
+test("collapsed directories are scoped to the repository that owns them", () => {
+  const view = createHarness({ changesViewMode: "tree" });
+  try {
+    const doc = view.dom.window.document;
+    view.postState(treeChangesState());
+    directory(doc, "Staged Changes", "src").click();
+    assert.deepEqual(view.uiState()?.collapsedChangeDirs, ["/work/alpha\u0000staged\u0000src"]);
+
+    // Same relative path, another repository: it must start expanded.
+    view.postState({ ...treeChangesState(), selectedRepository: "/work/beta" });
+    assert.equal(
+      directory(doc, "Staged Changes", "src").getAttribute("aria-expanded"),
+      "true",
+      "a different repository does not inherit this collapse"
+    );
+
+    // Returning to the first repository restores its own state.
+    view.postState(treeChangesState());
+    assert.equal(
+      directory(doc, "Staged Changes", "src").getAttribute("aria-expanded"),
+      "false",
+      "the first repository keeps its collapsed directory"
+    );
+  } finally {
+    view.close();
+  }
+});
+
+test("every file action and Diff target behaves identically in list and tree mode", () => {
+  const snapshot = (persisted?: Record<string, unknown>) => {
+    const view = createHarness(persisted);
+    try {
+      const doc = view.dom.window.document;
+      view.postState(treeChangesState());
+      openChanges(doc);
+      const entries: any[] = [{ key: "$shape", directories: doc.querySelectorAll(".change-dir").length }];
+      for (const row of [...doc.querySelectorAll<HTMLElement>(".change-file")]) {
+        const key = `${row.dataset.group}:${row.dataset.path}`;
+        const actions = [...row.querySelectorAll<HTMLButtonElement>(".file-action")];
+        entries.push({ key: `${key}:actions`, labels: actions.map((action) => action.getAttribute("aria-label")) });
+        for (const action of actions) {
+          action.click();
+          entries.push({ key: `${key}:${action.getAttribute("aria-label")}`, message: JSON.parse(JSON.stringify(view.messages.at(-1))) });
+        }
+        (row.querySelector(".file-open") as HTMLButtonElement).click();
+        entries.push({ key: `${key}:open`, message: JSON.parse(JSON.stringify(view.messages.at(-1))) });
+      }
+      entries.sort((left, right) => left.key.localeCompare(right.key));
+      return entries;
+    } finally {
+      view.close();
+    }
+  };
+  const list = snapshot();
+  const tree = snapshot({ changesViewMode: "tree" });
+  assert.equal(list.find((entry) => entry.key === "$shape")?.directories, 0, "list mode really paints the flat list");
+  assert.ok(
+    (tree.find((entry) => entry.key === "$shape")?.directories ?? 0) > 0,
+    "the second snapshot really paints a tree"
+  );
+  assert.deepEqual(
+    tree.filter((entry) => entry.key !== "$shape"),
+    list.filter((entry) => entry.key !== "$shape"),
+    "the mode changes the layout, not the messages"
+  );
+
+  const labels = (key: string) => list.find((entry) => entry.key === `${key}:actions`)?.labels;
+  assert.deepEqual(labels("staged:src/a.ts"), ["撤销此文件的暂存"]);
+  assert.deepEqual(labels("unstaged:src/z.ts"), ["暂存此文件", "恢复此文件的工作区改动"]);
+  assert.deepEqual(labels("unstaged:alpha.ts"), ["暂存此文件", "删除未跟踪文件"]);
+  assert.deepEqual(labels("unstaged:src/conflict.ts"), [], "a conflicted file offers no stage or restore action");
+});
+
+test("switching the changes view leaves focus on the toggle button", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState(treeChangesState());
+    assert.equal((doc.querySelector(".changes-more") as HTMLDetailsElement).open, false);
+    const before = viewToggle(doc)!;
+    before.focus();
+    assert.equal(doc.activeElement, before, "the toggle can hold focus");
+    before.click();
+    const after = viewToggle(doc)!;
+    assert.notEqual(after, before, "the click rebuilt the header");
+    assert.equal(doc.activeElement, after, "focus is re-found by its data-action identity");
+    assert.equal(after.getAttribute("aria-label"), "切换到列表显示");
+    assert.equal((doc.querySelector(".changes-more") as HTMLDetailsElement).open, false, "switching the view does not open the section");
+    after.click();
+    const back = viewToggle(doc)!;
+    assert.equal(back.getAttribute("aria-label"), "切换到树状显示");
+    assert.equal(doc.activeElement, back);
+
+    // The same invariant while the section is open: the sibling toggle must not
+    // close it, either.
+    openChanges(doc);
+    assert.equal((doc.querySelector(".changes-more") as HTMLDetailsElement).open, true);
+    viewToggle(doc)!.click();
+    assert.equal((doc.querySelector(".changes-more") as HTMLDetailsElement).open, true, "switching the view does not close an open section");
+  } finally {
+    view.close();
+  }
+});
+
+test("windows separators are normalized once for both the list and the tree", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState({
+      ...state([a], 61),
+      hasUnstaged: true,
+      unstagedCount: 1,
+      changes: [{ path: "src\\nested\\file.ts", staged: false, unstaged: true, worktreeKind: "modify", conflicted: false }],
+    });
+    const row = doc.querySelector<HTMLElement>("#changes .change-file")!;
+    assert.equal(row.querySelector(".file-name")?.textContent, "file.ts");
+    assert.equal(row.querySelector(".file-path")?.textContent, "src/nested/");
+
+    viewToggle(doc)!.click();
+    assert.deepEqual(directTreeRows(groupTree(doc, "Changes")), ["dir:src"]);
+    assert.deepEqual(directTreeRows(directoryGroup(doc, directory(doc, "Changes", "src"))), ["dir:nested"]);
+    assert.deepEqual(
+      directTreeRows(directoryGroup(doc, directory(doc, "Changes", "src/nested"))),
+      ["file:file.ts"],
+      "the tree splits the same single-backslash path"
+    );
+  } finally {
+    view.close();
+  }
+});
+
+test("a background poll keeps focus on the directory row it is rebuilding", () => {
+  const view = createHarness({ changesViewMode: "tree" });
+  try {
+    const doc = view.dom.window.document;
+    view.postState(treeChangesState());
+    openChanges(doc);
+    const src = directory(doc, "Staged Changes", "src");
+    src.focus();
+    assert.equal(doc.activeElement, src);
+    src.click();
+    assert.equal(doc.activeElement, src, "collapsing does not move focus off the row");
+    assert.equal(src.getAttribute("aria-expanded"), "false");
+
+    view.postState({ ...treeChangesState(), stagedCount: 7 });
+    const rebuilt = directory(doc, "Staged Changes", "src");
+    assert.notEqual(rebuilt, src, "the poll replaced the row");
+    assert.equal(doc.activeElement, rebuilt, "focus follows the path + group identity");
+    assert.equal(rebuilt.getAttribute("aria-expanded"), "false", "the rebuilt row keeps the persisted collapse");
+  } finally {
+    view.close();
+  }
+});
+
+test("an edit stop keeps its own summary and still exposes the view toggle", () => {
+  const view = createHarness();
+  try {
+    const doc = view.dom.window.document;
+    view.postState({ ...treeChangesState(), rebaseInProgress: true, pausedReason: "edit", stoppedAt: a, conflictCount: 0 });
+    const summary = doc.querySelector(".changes-more > summary")!;
+    assert.equal(summary.textContent, "本次 edit stop 的文件", "the stop reason is not replaced by the panel title");
+    assert.equal(summary.getAttribute("aria-label"), "本次 edit stop 的文件");
+    assert.ok(viewToggle(doc), "the mode can still be switched while stopped");
+  } finally {
+    view.close();
+  }
+});
+
 function worktreeState(count = 1): Record<string, unknown> {
   return {
     ...state([a], 7),
@@ -829,7 +1185,7 @@ test("only the two allowed AI compose entries exist in every UI state", () => {
 
       // The draft-only entry is gone everywhere, including the Changes file
       // list and the edit-stop banner.
-      assert.deepEqual(draftButtons("#changes"), [], `${item.name}: no draft-only entry in Changes/查看改动文件`);
+      assert.deepEqual(draftButtons("#changes"), [], `${item.name}: no draft-only entry in 源代码管理`);
       assert.deepEqual(draftButtons("#banner"), [], `${item.name}: no draft-only entry in the banner`);
       assert.deepEqual(aiButtons("#banner"), [], `${item.name}: no AI action in the banner, even at an edit stop`);
 
@@ -2267,9 +2623,9 @@ test("the expanded changes list is labelled for what it actually shows", () => {
       changes: [{ path: "src/a.ts", indexKind: "modify", worktreeKind: null, staged: true, unstaged: false }],
     });
     const summary = doc.querySelector(".changes-more > summary")!;
-    assert.equal(summary.textContent, "查看改动文件", "the visible label describes the file list");
-    assert.equal(summary.getAttribute("title"), "查看改动文件", "the pointer tooltip uses the same label");
-    assert.equal(summary.getAttribute("aria-label"), "查看改动文件", "the accessible name uses the same label");
+    assert.equal(summary.textContent, "源代码管理", "the visible label mirrors the source-control panel");
+    assert.equal(summary.getAttribute("title"), "源代码管理", "the pointer tooltip uses the same label");
+    assert.equal(summary.getAttribute("aria-label"), "源代码管理", "the accessible name uses the same label");
   } finally {
     view.close();
   }

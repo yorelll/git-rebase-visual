@@ -47,6 +47,14 @@
   let keyboardPickup = null;
   const expandedLockedRuns = new Set();
   let changesMoreOpen = false;
+  // Which shape the Changes region paints. `list` is the original flat list;
+  // `tree` nests each group by directory. This is local UI state, persisted in
+  // `vscode.setState`, never sent to the host.
+  let changesViewMode = "list";
+  // Collapsed directories, keyed by `repository\0group\0path`. Empty means every
+  // directory is expanded, which is also the default for paths nobody has
+  // collapsed yet.
+  const collapsedChangeDirs = new Set();
   let inlineToastTimer = null;
   let menuRestoreFocus = null;
   let menuClosing = false;
@@ -113,6 +121,11 @@
       if (el.dataset?.action) return { kind: "change-action", ...identity, action: el.dataset.action };
       return { kind: "change-row", ...identity };
     }
+    // A tree directory row also owns a tab stop. Its identity is the directory
+    // path plus the group: the same path can appear once per group, and the
+    // row is rebuilt on every poll that changes the file list.
+    const dirRow = el.closest?.(".change-dir");
+    if (dirRow?.dataset.dirKey) return { kind: "change-dir", path: dirRow.dataset.dirKey, group: dirRow.dataset.group };
     if (el.closest?.("#banner") && el.dataset?.action) return { kind: "banner-action", action: el.dataset.action };
     if (el.dataset?.action) return { kind: "action", action: el.dataset.action };
     return null;
@@ -150,6 +163,9 @@
     if (el.closest?.("fieldset[disabled]")) return false;
     if (el.getAttribute?.("tabindex") === "-1") return false;
     if (el.closest?.(".hidden")) return false;
+    // A collapsed tree directory hides its group with the `hidden` attribute;
+    // an element inside it exists but cannot receive focus.
+    if (el.closest?.("[hidden]")) return false;
     const details = el.closest?.("details");
     if (details && !details.open && details.firstElementChild !== el) return false;
     return true;
@@ -176,6 +192,9 @@
       const row = findChangeRow(identity);
       if (!row) return null;
       target = identity.kind === "change-row" ? row : findByData(row, "action", identity.action);
+    } else if (identity.kind === "change-dir") {
+      target = [...changesEl.querySelectorAll(".change-dir")]
+        .find((candidate) => candidate.dataset.dirKey === identity.path && candidate.dataset.group === identity.group) || null;
     } else if (identity.kind === "action") {
       target = findByData(document, "action", identity.action);
     }
@@ -194,9 +213,14 @@
     // A vanished locked-run key likewise must not jump to an unrelated run:
     // such a run holds a different commit set and is not the user's context.
     const candidates = [];
-    if (identity.kind === "change-action" || identity.kind === "change-row") {
-      const row = findChangeRow(identity);
-      if (row) candidates.push(row, ...row.querySelectorAll("button"));
+    if (identity.kind === "change-action" || identity.kind === "change-row" || identity.kind === "change-dir") {
+      if (identity.kind === "change-dir") {
+        const dir = focusTargetFor(identity);
+        if (dir) candidates.push(dir);
+      } else {
+        const row = findChangeRow(identity);
+        if (row) candidates.push(row, ...row.querySelectorAll("button"));
+      }
       candidates.push(changesEl.querySelector(".changes-more > summary"));
     } else if (identity.kind === "banner" || identity.kind === "banner-action") {
       const body = bannerBodyEl();
@@ -531,9 +555,12 @@
     return ({ modify: { mark: "M", label: "已修改" }, add: { mark: "A", label: "已添加" }, delete: { mark: "D", label: "已删除" }, rename: { mark: "R", label: "已重命名" }, untracked: { mark: "U", label: "未跟踪" }, unmerged: { mark: "U", label: "存在冲突" } })[kind] || { mark: "M", label: "已修改" };
   }
   function fileNameAndPath(filePath) {
-    const normalized = String(filePath || "").replace(/\\\\/g, "/");
-    const at = normalized.lastIndexOf("/");
-    return at < 0 ? { name: normalized, parent: "" } : { name: normalized.slice(at + 1), parent: normalized.slice(0, at + 1) };
+    // Reuse the tree's separator normalization. The old regexp here matched two
+    // literal backslashes, so a Windows-style path kept its separator in the
+    // displayed name while the tree split it correctly.
+    const segments = changePathSegments(filePath);
+    const name = segments.pop() || "";
+    return { name, parent: segments.length ? `${segments.join("/")}/` : "" };
   }
   function changeAction(icon, title, onClick) {
     const action = document.createElement("button");
@@ -544,6 +571,136 @@
     action.addEventListener("pointerdown", (event) => event.stopPropagation());
     action.addEventListener("click", (event) => { event.stopPropagation(); onClick(); });
     return action;
+  }
+  // The flat row and the tree row must stay behaviourally identical: the same
+  // status badge, the same `.file-open` Diff button and the same conditional
+  // action set. Only the parent path (`hidePath`) and the indent depth differ.
+  function createChangeFileRow(change, side, options = {}) {
+    // Deliberately not a tab stop: the row has no keyboard action of its own.
+    // `.file-open` and `.file-action` are the real controls, and
+    // `.change-file:focus-within` still reveals `.file-actions` while one of
+    // them holds focus. A row-level tab stop only added a dead Press of Tab
+    // before every file.
+    const row = document.createElement("div"); row.className = "change-file";
+    // The same path can appear once per group (staged and unstaged), so the
+    // focus key is path + group, never the path alone.
+    row.dataset.path = change.path; row.dataset.group = side;
+    if (options.depth) row.style.setProperty("--change-depth", String(options.depth));
+    const kind = side === "staged" ? change.indexKind : change.worktreeKind;
+    const visual = changeState(kind);
+    const status = document.createElement("span"); status.className = `file-state file-state-${kind || "modify"}`; status.textContent = visual.mark; status.title = visual.label; status.setAttribute("aria-label", visual.label);
+    const target = document.createElement("button"); target.type = "button"; target.className = "file-open"; target.title = change.path; target.setAttribute("aria-label", `打开 Diff：${change.path}`); target.dataset.action = "open-diff";
+    const pieces = fileNameAndPath(change.path); const name = document.createElement("span"); name.className = "file-name"; name.textContent = pieces.name;
+    target.append(name);
+    // The tree already expresses the parent directories, so the repeated
+    // `.file-path` would spend its width on information already on screen.
+    if (!options.hidePath) {
+      const parentPath = document.createElement("span"); parentPath.className = "file-path"; parentPath.textContent = pieces.parent;
+      target.append(parentPath);
+    }
+    target.onclick = () => vscode.postMessage({ type: "openWorktreeDiff", path: change.path });
+    const actions = document.createElement("span"); actions.className = "file-actions";
+    if (side === "unstaged" && !change.conflicted) actions.append(changeAction("+", "暂存此文件", () => vscode.postMessage({ type: "stageFile", path: change.path })));
+    if (!change.conflicted && !(side === "unstaged" && kind === "untracked")) {
+      actions.append(changeAction("↶", side === "staged" ? "撤销此文件的暂存" : "恢复此文件的工作区改动", () => requestRestore(change, side)));
+    } else if (side === "unstaged" && kind === "untracked") {
+      actions.append(changeAction("⌫", "删除未跟踪文件", () => requestRestore(change, side)));
+    }
+    row.append(status, target, actions);
+    return row;
+  }
+  function changePathSegments(filePath) {
+    return String(filePath || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  }
+  // The same relative path in two repositories is not the same directory, so a
+  // collapsed row belongs to the repository that owns it. `selectedRepository`
+  // is the host's current root (see `repositoryState()`); the empty prefix only
+  // covers the first state, before the host has named a repository.
+  function collapsedDirKey(side, path) {
+    return `${state.selectedRepository || ""}\u0000${side}\u0000${path}`;
+  }
+  // Build one group's directory tree. Groups are built separately on purpose:
+  // the same path can be staged and unstaged at once, and merging those two
+  // views would make one row stand for two different states.
+  function buildChangeTree(items) {
+    const root = { children: [] };
+    items.forEach((change) => {
+      const segments = changePathSegments(change.path);
+      const name = segments.pop() || String(change.path || "");
+      let node = root;
+      let directory = "";
+      segments.forEach((segment) => {
+        directory = directory ? `${directory}/${segment}` : segment;
+        let child = node.children.find((candidate) => candidate.kind === "dir" && candidate.name === segment);
+        if (!child) { child = { kind: "dir", name: segment, path: directory, children: [] }; node.children.push(child); }
+        node = child;
+      });
+      node.children.push({ kind: "file", name, change });
+    });
+    const sort = (node) => {
+      // Directories first, then files, each by name. `changes` arrives in Git's
+      // porcelain order, which has no relationship to the tree order the reader
+      // expects.
+      node.children.sort((left, right) => {
+        if (left.kind !== right.kind) return left.kind === "dir" ? -1 : 1;
+        return left.name.localeCompare(right.name, undefined, { numeric: true });
+      });
+      node.children.filter((child) => child.kind === "dir").forEach(sort);
+    };
+    sort(root);
+    return root.children;
+  }
+  function appendChangeTree(parent, items, side) {
+    const renderNodes = (container, nodes, depth, ids) => {
+      nodes.forEach((node) => {
+        if (node.kind === "file") {
+          container.appendChild(createChangeFileRow(node.change, side, { depth, hidePath: true }));
+          return;
+        }
+        const key = collapsedDirKey(side, node.path);
+        const expanded = !collapsedChangeDirs.has(key);
+        const row = document.createElement("button");
+        row.type = "button"; row.className = "change-dir";
+        // A native <button> gives Enter/Space for free and is a real tab stop;
+        // `aria-expanded` on it describes the group below.
+        row.dataset.action = "toggle-change-dir"; row.dataset.group = side; row.dataset.dirKey = node.path;
+        row.style.setProperty("--change-depth", String(depth));
+        row.title = node.path;
+        // The visible text is only the leaf name. The accessible name repeats
+        // that leaf name and adds the side + full path, so the staged and
+        // working `src` directories are distinguishable to a screen reader
+        // without widening the visual row.
+        const dirLabel = `${side === "staged" ? "暂存目录" : "工作区目录"} ${node.path}`;
+        row.setAttribute("aria-label", dirLabel);
+        row.setAttribute("aria-expanded", expanded ? "true" : "false");
+        const arrow = document.createElement("span"); arrow.className = "dir-arrow"; arrow.setAttribute("aria-hidden", "true");
+        const label = document.createElement("span"); label.className = "dir-name"; label.textContent = node.name;
+        row.append(arrow, label);
+        // Deliberately not role="tree"/"treeitem": the rows have no roving tree
+        // navigation, so claiming that contract would lie to a screen reader.
+        // `aria-expanded` + `role="group"` describes exactly what is implemented.
+        const children = document.createElement("div");
+        children.className = "change-dir-children"; children.id = `change-dir-group-${side}-${ids.next++}`;
+        children.setAttribute("role", "group");
+        // A role="group" has no name unless one is supplied; give it the same
+        // side-qualified name as its controlling button.
+        children.setAttribute("aria-label", dirLabel);
+        row.setAttribute("aria-controls", children.id);
+        children.hidden = !expanded;
+        row.addEventListener("click", () => {
+          const show = row.getAttribute("aria-expanded") !== "true";
+          row.setAttribute("aria-expanded", show ? "true" : "false");
+          children.hidden = !show;
+          if (show) collapsedChangeDirs.delete(key); else collapsedChangeDirs.add(key);
+          persistUi();
+        });
+        container.append(row, children);
+        renderNodes(children, node.children, depth + 1, ids);
+      });
+    };
+    const root = document.createElement("div"); root.className = "change-tree";
+    renderNodes(root, buildChangeTree(items), 0, { next: 0 });
+    parent.appendChild(root);
   }
   function appendChangeFiles(parent, changes) {
     const staged = changes.filter((change) => change.staged);
@@ -565,30 +722,8 @@
         );
       }
       header.appendChild(groupActions); parent.appendChild(header);
-      items.forEach((change) => {
-        // Deliberately not a tab stop: the row has no keyboard action of its
-        // own. `.file-open` and `.file-action` are the real controls, and
-        // `.change-file:focus-within` still reveals `.file-actions` while one
-        // of them holds focus. A row-level tab stop only added a dead Press of
-        // Tab before every file.
-        const row = document.createElement("div"); row.className = "change-file";
-        // The same path can appear once per group (staged and unstaged), so the
-        // focus key is path + group, never the path alone.
-        row.dataset.path = change.path; row.dataset.group = side;
-        const kind = side === "staged" ? change.indexKind : change.worktreeKind;
-        const visual = changeState(kind);
-        const status = document.createElement("span"); status.className = `file-state file-state-${kind || "modify"}`; status.textContent = visual.mark; status.title = visual.label; status.setAttribute("aria-label", visual.label);
-        const target = document.createElement("button"); target.type = "button"; target.className = "file-open"; target.title = change.path; target.setAttribute("aria-label", `打开 Diff：${change.path}`); target.dataset.action = "open-diff";
-        const pieces = fileNameAndPath(change.path); const name = document.createElement("span"); name.className = "file-name"; name.textContent = pieces.name; const parentPath = document.createElement("span"); parentPath.className = "file-path"; parentPath.textContent = pieces.parent; target.append(name, parentPath); target.onclick = () => vscode.postMessage({ type: "openWorktreeDiff", path: change.path });
-        const actions = document.createElement("span"); actions.className = "file-actions";
-        if (side === "unstaged" && !change.conflicted) actions.append(changeAction("+", "暂存此文件", () => vscode.postMessage({ type: "stageFile", path: change.path })));
-        if (!change.conflicted && !(side === "unstaged" && kind === "untracked")) {
-          actions.append(changeAction("↶", side === "staged" ? "撤销此文件的暂存" : "恢复此文件的工作区改动", () => requestRestore(change, side)));
-        } else if (side === "unstaged" && kind === "untracked") {
-          actions.append(changeAction("⌫", "删除未跟踪文件", () => requestRestore(change, side)));
-        }
-        row.append(status, target, actions); parent.appendChild(row);
-      });
+      if (changesViewMode === "tree") appendChangeTree(parent, items, side);
+      else items.forEach((change) => parent.appendChild(createChangeFileRow(change, side)));
     };
     appendGroup("Staged Changes", staged, "staged");
     appendGroup("Changes", unstaged, "unstaged");
@@ -616,6 +751,15 @@
       !!state.hasStaged, !!state.hasUnstaged,
       state.stagedCount || 0, state.unstagedCount || 0,
       !!state.llmConfigured, !!state.rebaseInProgress, state.pausedReason ?? null,
+      // A repository switch must rebuild even when both repositories happen to
+      // have the same changes: the accessible directory names and the
+      // repository-scoped collapse keys both derive from this root.
+      state.selectedRepository ?? null,
+      // The toggle lives outside the host state; including the mode here is
+      // what lets the click force a real rebuild instead of being swallowed by
+      // the cache. Collapsed directories stay out: their state is DOM-owned,
+      // exactly like `changesMoreOpen`.
+      changesViewMode,
       // `changesMoreOpen` is not part of the key: it is persisted UI state that
       // the `<details>` element already reflects natively. Including it makes
       // the programmatic `open` write fire a toggle event that changes the key
@@ -639,17 +783,61 @@
       const hint = document.createElement("div"); hint.className = "changes-hint"; hint.textContent = "配置 LLM 后可生成 AI commit message。";
       changesEl.append(hint, button("打开 LLM 设置", () => vscode.postMessage({ type: "openLlmSettings" }), { action: "open-llm-settings" }));
     }
+    // The mode toggle is a sibling of <summary>, not a child of it. A button is
+    // valid phrasing content in summary, but nesting one interactive control
+    // inside another makes a click both switch the view and open/close the
+    // section (and leaves browsers/AT to guess which action was intended). A
+    // positioning wrapper lets the button sit on the title row while staying a
+    // sibling of the whole <details>.
+    const wrap = document.createElement("div"); wrap.className = "changes-more-wrap";
     const more = document.createElement("details"); more.className = "changes-more"; more.open = changesMoreOpen || atEditStop;
     more.addEventListener("toggle", () => { changesMoreOpen = more.open; persistUi(); });
     // This is the only entry to the Changes file list, so the label must say
-    // what it shows. The tooltip and accessible name repeat the same copy; the
-    // old "更多提交选项" promised more commit actions instead.
+    // what it shows. "源代码管理" matches the VS Code panel this view mirrors;
+    // the tooltip and accessible name repeat the same copy. At an edit stop the
+    // summary instead names why that stop listed the files, which is not the
+    // same thing as the panel title.
     const summary = document.createElement("summary");
-    const moreLabel = atEditStop ? "本次 edit stop 的文件" : "查看改动文件";
+    const moreLabel = atEditStop ? "本次 edit stop 的文件" : "源代码管理";
     summary.textContent = moreLabel; summary.title = moreLabel; summary.setAttribute("aria-label", moreLabel);
     summary.dataset.action = "changes-more"; more.appendChild(summary);
     appendChangeFiles(more, state.changes || []);
-    changesEl.appendChild(more);
+    const nextMode = changesViewMode === "tree" ? "list" : "tree";
+    const toggleLabel = nextMode === "tree" ? "切换到树状显示" : "切换到列表显示";
+    const toggle = document.createElement("button");
+    toggle.type = "button"; toggle.className = "changes-view-toggle";
+    // Stable focus identity across the rebuild this button itself triggers.
+    toggle.dataset.action = "toggle-changes-view";
+    toggle.title = toggleLabel; toggle.setAttribute("aria-label", toggleLabel);
+    // The icon names the mode the click will produce, not the current one.
+    toggle.innerHTML = changesViewIcon(nextMode);
+    toggle.addEventListener("click", (event) => { event.stopPropagation(); switchChangesView(); });
+    // The toggle comes first in DOM order inside this file-list block, before
+    // any directory or file row, so keyboard users reach it before the list
+    // content (the optional LLM hint above this block remains earlier). Visually
+    // it is pinned to the title row by the wrapper.
+    wrap.append(toggle, more);
+    changesEl.appendChild(wrap);
+  }
+  function changesViewIcon(mode) {
+    const attrs = 'viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"';
+    // Inline SVG keeps the icon on `currentColor`; there is no icon font or
+    // dependency to load, and the glyph inherits the themed foreground.
+    if (mode === "tree") {
+      return `<svg ${attrs}><path fill="none" stroke="currentColor" stroke-width="1.2" d="M4 3v10M4 6.2h4.6M4 11h4.6"/><circle cx="4" cy="3" r="1.5" fill="currentColor"/><circle cx="10" cy="6.2" r="1.5" fill="currentColor"/><circle cx="10" cy="11" r="1.5" fill="currentColor"/></svg>`;
+    }
+    return `<svg ${attrs}><path fill="none" stroke="currentColor" stroke-width="1.2" d="M2.8 4.2h10.4M2.8 8h10.4M2.8 11.8h10.4"/></svg>`;
+  }
+  function switchChangesView() {
+    // Capture by identity, never by node: `renderChanges()` replaces the button
+    // the click was delivered to.
+    const focus = captureFocusIdentity();
+    changesViewMode = changesViewMode === "tree" ? "list" : "tree";
+    persistUi();
+    // Unlike a poll, this call happens outside `render()`, so it restores the
+    // focus itself.
+    renderChanges();
+    restoreFocusIdentity(focus);
   }
   function changeButton(text, ctx) {
     return button(text, () => vscode.postMessage({ type: "openCompose", mode: ctx.mode, ai: ctx.ai, thenEdit: false }), { primary: ctx.primary });
@@ -1440,8 +1628,15 @@
   }
   tooltipEl.addEventListener("mouseenter", () => { tipOverTip = true; }); tooltipEl.addEventListener("mouseleave", () => { tipOverTip = false; hideTooltip(); });
 
-  function persistUi() { vscode.setState({ filterText, changesMoreOpen, expandedLockedRuns: [...expandedLockedRuns] }); }
-  function restoreUi() { const saved = vscode.getState(); if (!saved) return; filterText = typeof saved.filterText === "string" ? saved.filterText : ""; changesMoreOpen = !!saved.changesMoreOpen; (saved.expandedLockedRuns || []).forEach((key) => expandedLockedRuns.add(key)); }
+  function persistUi() { vscode.setState({ filterText, changesMoreOpen, expandedLockedRuns: [...expandedLockedRuns], changesViewMode, collapsedChangeDirs: [...collapsedChangeDirs] }); }
+  function restoreUi() {
+    const saved = vscode.getState(); if (!saved) return;
+    filterText = typeof saved.filterText === "string" ? saved.filterText : "";
+    changesMoreOpen = !!saved.changesMoreOpen;
+    (saved.expandedLockedRuns || []).forEach((key) => expandedLockedRuns.add(key));
+    changesViewMode = saved.changesViewMode === "tree" ? "tree" : "list";
+    (saved.collapsedChangeDirs || []).forEach((key) => collapsedChangeDirs.add(key));
+  }
   // Commands must never steal IME input or normal typing in editable controls.
   document.addEventListener("compositionstart", () => { isComposingInput = true; }, true);
   document.addEventListener("compositionend", () => { isComposingInput = false; }, true);

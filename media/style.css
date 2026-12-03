@@ -200,13 +200,141 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   color: var(--vscode-descriptionForeground);
 }
 
-.changes-more {
+/* The positioning wrapper keeps the mode toggle a sibling of the whole
+   <details>. A <button> is valid phrasing content inside <summary>, but nesting
+   one interactive control in another makes a click toggle the section as well
+   as switch the view. */
+.changes-more-wrap {
+  position: relative;
   margin-top: 2px;
+}
+
+.changes-more {
+  margin-top: 0;
 }
 
 .changes-more > summary {
   cursor: pointer;
   font-size: 11.5px;
+  /* Reserve the toggle's corner so the title never runs underneath it. */
+  padding-right: 24px;
+}
+
+/* Opacity alone hides the toggle. It must stay hit-testable at rest: toggling
+   `pointer-events` with :hover made a cold press at the hidden button fall
+   through to <summary> and open the section instead of switching the view. */
+.changes-view-toggle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  color: var(--vscode-icon-foreground, var(--vscode-foreground));
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.changes-more-wrap:hover > .changes-view-toggle,
+.changes-more-wrap:focus-within > .changes-view-toggle,
+.changes-view-toggle:focus {
+  opacity: 1;
+}
+
+.changes-view-toggle:hover {
+  background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
+}
+
+.changes-view-toggle:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+/* One CSS variable, not accumulated nesting padding: every row reads the same
+   `--change-depth` and the width cannot drift with the depth of the tree. */
+.change-tree {
+  min-width: 0;
+}
+
+.change-dir {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  /* The file rows spend 2px on their left border; the extra 2px here keeps the
+     directory arrow aligned with the file status badge without painting a
+     second vertical bar that stays at the row-box edge at every depth. */
+  padding: 3px 5px 3px calc(7px + var(--change-depth, 0) * 14px);
+  border: 0;
+  color: var(--vscode-foreground);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.change-dir:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.change-dir:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+/* The 13px slot matches `.file-state`; with the shared 6px gap, directory names
+   and file names then start at the same x at every depth. The triangle is
+   centred inside the slot instead of sizing the slot from its own borders. */
+.change-dir .dir-arrow {
+  flex: 0 0 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+}
+
+.change-dir .dir-arrow::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 5px solid currentColor;
+}
+
+/* The rotation is instant: this list is rebuilt on every selection, and the
+   project rules forbid entrance animation on list rows. With no transition
+   there is no motion for `prefers-reduced-motion` to suppress. */
+.change-dir[aria-expanded="false"] .dir-arrow {
+  transform: rotate(-90deg);
+}
+
+.change-dir .dir-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.change-dir-children {
+  min-width: 0;
+}
+
+.change-dir-children[hidden] {
+  display: none;
 }
 
 .file-group-header {
@@ -249,7 +377,10 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 3px 5px;
+  /* Tree rows carry their depth in one inherited-free custom property, so a
+     nested directory adds no padding to its container and the file row can
+     still truncate inside a 260px sidebar. */
+  padding: 3px 5px 3px calc(5px + var(--change-depth, 0) * 14px);
   border-left: 2px solid var(--vscode-panel-border);
 }
 
@@ -327,7 +458,7 @@ button, .grip, .dot, .lock-icon, .stopped-badge {
 /* The button itself must be hit-testable even while the strip is at opacity:0:
    that press is what reveals the row in the first place. */
 .file-action { min-width: 21px; padding: 1px 4px; font: 12px var(--vscode-editor-font-family, monospace); pointer-events: auto; }
-@media (hover: none) { .file-actions, .file-group-actions { opacity: 1; } }
+@media (hover: none) { .file-actions, .file-group-actions, .changes-view-toggle { opacity: 1; } }
 
 .direction,
 .timeline-end {
