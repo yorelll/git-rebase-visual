@@ -119,6 +119,16 @@ code --install-extension dist-vsix/git-rebase-visual-<version>.vsix
 
 ### 更新记录
 
+- **0.9.6** — 多仓库切换：工作区里每个仓库都能被列出并记住选择，修复子目录仓库“无任何显示”：
+  - **面板不再硬绑第一个文件夹**：此前只解析 `workspaceFolders[0]`，多个仓库同时打开、活动文件夹属于排在后面的另一个仓库时，面板可能空列表或显示别的仓库。现在逐个用 `rev-parse --show-toplevel` 解析每个文件夹的仓库根，非仓库文件夹跳过，按规范化路径去重（Windows 大小写折叠），并检查 `.git` 仍可用，已删除的仓库不会被会话缓存复用。`upstream` 范围本身没有 commit 时仍如实显示 `↑0 ↓0`。
+  - **选择与持久化**：侧栏顶部「仓库」下拉列出全部仓库（多仓库或多文件夹时出现），选择写入 `workspaceState`（键 `gitRebaseVisual.selectedRepository`），重开 VS Code 后恢复；默认顺序为已保存选择 → 当前会话选择 → 活动编辑器所在仓库 → 第一个可用项。保存的仓库不在当前工作区时回退、记一次日志并更新 memento，任何操作都不会作用于陈旧 root；全部仓库消失时保留存储值但不启用任何动作。
+  - **远程窗口跟随活动编辑器**：`activeEditorRepository` 原先只接受 `uri.scheme === "file"`，Remote-SSH 的 `vscode-remote` 文档被整体跳过，首次默认退回第一个文件夹。现在按“拒绝已知非文件 scheme + 要求绝对 `fsPath`”判定，`file` / `vscode-remote` / `vscode-vfs` 均生效。
+  - **跨仓库暂停记录隔离**：`pendingRewrite` 增加仓库标识并改为按 root 键控的映射；Continue/Abort/跳过/追加/回退只读取当前 root 的记录。此前在 A 暂停时切到同样暂停的 B，点 Continue 会在 B 执行却完成 A 的 undo 记录、用 A 的 oldTip 审计，Abort 则会作废 A 的记录；现在切走再切回 A 的暂停上下文仍在，暂停期间允许浏览其他仓库。
+  - **持久化失败不再回退选择**：`chooseRepository` 让活跃会话内的当前选择优先于 stored；`persistSelectedRepository` 串行 latest-wins，写入失败保留内存选择、写日志并在侧栏提示。此前 `workspaceState.update` 抛错或滞后时，下一次 1.5 秒刷新会把刚切到的仓库拉回旧值，只有下拉框回弹。
+  - **切换竞争与写目标**：切换同步绑定新 root 并递增刷新代次，切换前在途的刷新不能发布旧仓库帧；错误帧仍携带 `repositories` / `selectedRepository` / `workspaceFolderCount`。多文件夹且无选择时 `cwd()` 返回 `undefined` 而不是回落到 folder 0，所有命令路径在缺少目标时直接结束（单文件夹保留原兜底）。
+  - **本轮引入回归的收尾**：修掉每次刷新误写 `已保存的仓库 … 不在当前工作区，改选 …` 的假诊断（只有当前与已保存值都无法解析时才判定回退）；切换成功改为在宿主回显后播报，busy/未知 root 拒绝由宿主发送 `selectionRejected`，且原因只由可见 toast 播报一次，不再同时进入两个 `aria-live` 区域。
+  - **验证**：三轮独立评审（0-9-11 批准但 3×P2 → 0-9-12 无异议 → 0-9-13 无异议）；每个修复都有修复前失败的红色证明。本地定向 `repositorySwitcher` 18/18、`webviewDom` 62/62；远程 Ubuntu 全量 **495 项 / 495 通过、0 失败、0 取消、0 跳过**（34.4 秒，沙箱随后清空）；VSIX 12 个条目、白名单校验通过，包内 `extension/dist/extension.js` 与现场重建逐字节相同。延后 P3 见 `docs/improvement/improvement.md` 的 0.9.6 小节。
+
 - **0.9.5** — 新增“代码回退至工作区 / 暂存区”，并把 Compose/AI 面板的主次理清：
   - **代码回退**：右键菜单新增两项，只把选中的 commit 从历史取出，内容落到工作区或暂存区；后续 commit 重放（hash 变化属预期）。停在目标（`edit`）→ 重置到前驱（`--soft` 暂存区 / `--mixed` 工作区）→ `stash push --include-untracked` 并把快照先写为意图记录 → `rebase --skip` 丢掉该 commit 并重放后续 → 结束后先还原用户 autostash、再还原取出的内容。拒绝：锁定 commit、merge commit、范围内后代 merge、过期目标；已推送需明确确认。重放冲突保留快照并提示 Continue/Abort；成功提示不复用旧 hash；根提交回退会说明留下空根提交；内容未处理时 Undo 被阻止并说明原因。
   - **崩溃恢复**：快照与 SHA 之间的窗口用“意图记录 + 唯一 label”在启动时收养；不可读的 stash 列表**永不清除记录**（此前 `git stash list` 成功但输出为空会被误判为“没有匹配”并清除，导致内容未恢复却显示完成），可经 `refs/stash` 的 subject 找回；后台对账与状态重置也收养；仍有未恢复内容时只报“历史已改写、内容尚未恢复”。
