@@ -27,9 +27,9 @@
  * with the aggregator gone the glob no longer double-counts, and that is exactly
  * why the reason has to be recorded precisely rather than restated from memory.
  *
- * The concurrency is fixed at 3 on purpose. `docs/research/test-performance.md`
- * measured that going to 6 saves about 15 s and produced two flaky failures in
- * one of two runs. There is no reason to buy 15 s with a flaky release gate.
+ * The concurrency is fixed at 3 on purpose. The remote Linux full gate measured
+ * that going to 6 saves about 15 s and produced two flaky failures in one of two
+ * runs. There is no reason to buy 15 s with a flaky release gate.
  *
  * Every flag after `--` is forwarded to the test runner, so
  * `node scripts/run-tests.js -- --experimental-test-coverage` is the coverage

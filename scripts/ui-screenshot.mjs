@@ -175,7 +175,22 @@ function readColorDefaults(options = {}) {
     const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
     // `version` guards against reusing a cache written before extension colours,
     // bundle constants and the terminal ANSI map were added to the resolver.
-    if (cached.version === 8 && cached.stamp === stamp) return cached.defaults;
+    if (cached.version === 9 && cached.stamp === stamp) {
+      return attachRegistry(cached.defaults, cached.registry || []);
+    }
+  }
+  function attachRegistry(defaults, entries) {
+    const registry = new Map(
+      entries.map((entry) => [
+        entry.id,
+        {
+          declared: entry.declared == null ? null : new Set(entry.declared),
+          resolved: new Set(entry.resolved || []),
+        },
+      ])
+    );
+    Object.defineProperty(defaults, "__registry", { value: registry, enumerable: false, configurable: true });
+    return defaults;
   }
   const source = sourceOverride ?? fs.readFileSync(workbenchBundle, "utf8");
   // A spec is an object literal or a colour expression, not just a bare
@@ -198,6 +213,7 @@ function readColorDefaults(options = {}) {
   const constants = {
     "he.white": "#ffffff",
     "he.black": "#000000",
+    "he.lightgrey": "#D3D3D3",
     "he.transparent": "transparent",
   };
   // Minified registration variables referenced by later registrations
@@ -280,6 +296,17 @@ function readColorDefaults(options = {}) {
     }
     return text;
   };
+  /** The theme keys an object spec claims, so an unresolved key is not "absent". */
+  const declaredKinds = (text) => {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("{")) return null;
+    const body = objectSlice(trimmed).slice(1, -1);
+    return new Set(
+      splitTopLevel(body)
+        .map((entry) => entry.slice(0, entry.indexOf(":")).trim())
+        .filter((kind) => /^(dark|light|hcDark|hcLight)$/.test(kind))
+    );
+  };
   const parseObject = (text) => {
     const trimmed = objectSlice(text.trim());
     if (!trimmed.startsWith("{")) return {};
@@ -349,11 +376,16 @@ function readColorDefaults(options = {}) {
     return resolveExpression(expression);
   };
   const defaults = {};
+  const registry = new Map();
   let match;
   while ((match = registration.exec(source))) {
     const id = match[2];
     if (defaults[id]) continue;
     const parsed = resolve(match[3]);
+    registry.set(id, {
+      declared: declaredKinds(match[3]),
+      resolved: new Set(Object.keys(parsed)),
+    });
     if (Object.keys(parsed).length) {
       defaults[id] = parsed;
       if (match[1]) registryVars[match[1]] = parsed;
@@ -365,7 +397,13 @@ function readColorDefaults(options = {}) {
   const terminal = /"(terminal\.ansi[A-Za-z]+)"\s*:\s*\{\s*index:\s*\d+\s*,\s*defaults:\s*(\{[^{}]*\})/g;
   while ((match = terminal.exec(source))) {
     const parsed = parseObject(match[2]);
-    if (Object.keys(parsed).length) defaults[match[1]] = parsed;
+    if (Object.keys(parsed).length) {
+      defaults[match[1]] = parsed;
+      registry.set(match[1], {
+        declared: new Set(["dark", "light", "hcDark", "hcLight"]),
+        resolved: new Set(Object.keys(parsed)),
+      });
+    }
   }
   // Not every colour is registered by the workbench: extensions contribute
   // their own through `contributes.colors` (gitDecoration.* lives there, which
@@ -385,11 +423,24 @@ function readColorDefaults(options = {}) {
       if (value.light) normalized.light = value.light;
       if (value.highContrast) normalized.hcDark = value.highContrast;
       if (value.highContrastLight) normalized.hcLight = value.highContrastLight;
-      if (Object.keys(normalized).length) defaults[color.id] = normalized;
+      if (Object.keys(normalized).length) {
+        defaults[color.id] = normalized;
+        registry.set(color.id, {
+          declared: new Set(Object.keys(normalized)),
+          resolved: new Set(Object.keys(normalized)),
+        });
+      }
     }
   }
-  if (!sourceOverride) fs.writeFileSync(cacheFile, JSON.stringify({ version: 8, stamp, defaults }));
-  return defaults;
+  const serializedRegistry = [...registry].map(([id, entry]) => ({
+    id,
+    declared: entry.declared == null ? null : [...entry.declared],
+    resolved: [...entry.resolved],
+  }));
+  if (!sourceOverride) {
+    fs.writeFileSync(cacheFile, JSON.stringify({ version: 9, stamp, defaults, registry: serializedRegistry }));
+  }
+  return attachRegistry(defaults, serializedRegistry);
 }
 
 const themeKind = (name) =>
@@ -434,14 +485,71 @@ function unresolvedTokens(vars, extraCss) {
  */
 function unresolvedDetails(vars, defaults, name, extraCss) {
   const kind = themeKind(name);
+  const registry = defaults.__registry;
   return unresolvedTokens(vars, extraCss).map((token) => {
     const id = token.replace(/^--vscode-/, "").replace(/-/g, ".");
     const entry = defaults[id];
-    if (!entry) return { token, id, reason: "not-registered" };
+    const registered = registry?.get(id);
+    if (!entry) {
+      return { token, id, reason: registered ? "present-but-unresolved" : "not-registered" };
+    }
     if (entry[kind] === null) return { token, id, reason: "null-for-theme" };
-    if (!entry[kind]) return { token, id, reason: "absent-for-theme" };
+    if (!entry[kind]) {
+      // The registration exists and its object spec names this theme kind, but
+      // the expression did not resolve. That is a parser miss, not a theme
+      // that deliberately has no value.
+      if (registered && (registered.declared === null || registered.declared.has(kind))) {
+        return { token, id, reason: "present-but-unresolved" };
+      }
+      return { token, id, reason: "absent-for-theme" };
+    }
     return { token, id, reason: "present-but-unresolved" };
   });
+}
+
+/**
+ * The four themes the visual gates exercise. Pinned here rather than taken from
+ * `--theme` so regenerating the fixture cannot silently drop a theme.
+ */
+const FIXTURE_THEMES = ["dark_modern", "light_modern", "hc_black", "hc_light"];
+const TOKEN_FIXTURE = path.join(root, "test/fixtures/theme-tokens.json");
+
+/**
+ * The checked-in source of truth for the token values the jsdom contrast gates
+ * compare against. Every token either webview's CSS reads appears for every
+ * theme: a value the host cannot resolve is written as `null` (never omitted),
+ * and the `unresolved` list keeps the machine-readable reason.
+ *
+ * Only generic token values are emitted. Paths, host names and usernames from
+ * the local VS Code installation deliberately stay out of this file: the
+ * repository is public and the fixture is versioned.
+ */
+function buildTokenFixture(defaults) {
+  const css = fs.readFileSync(path.join(root, "media/style.css"), "utf8");
+  const compose = fs.readFileSync(path.join(root, "src/ui/composePanel.ts"), "utf8");
+  const sources = `${css}\n${compose}`;
+  const tokens = [...new Set([...sources.matchAll(/var\((--vscode-[\w-]+)/g)].map((match) => match[1]))].sort();
+  const themesOut = {};
+  for (const name of FIXTURE_THEMES) {
+    const vars = themeVariables(name, defaults);
+    const values = {};
+    for (const token of tokens) {
+      values[token] = Object.hasOwn(vars, token) ? vars[token] : null;
+    }
+    themesOut[name] = {
+      tokens: values,
+      unresolved: unresolvedDetails(vars, defaults, name, sources),
+    };
+  }
+  const appPackage = JSON.parse(fs.readFileSync(path.join(vscodeRoot, "package.json"), "utf8"));
+  return {
+    source: {
+      productName: appPackage.productName || "Visual Studio Code",
+      version: appPackage.version || "unknown",
+      generator: "node scripts/ui-screenshot.mjs --tokens --write-fixture",
+    },
+    themes: themesOut,
+  };
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -602,7 +710,7 @@ const scenarios = {
   /**
    * C5's adjacent state: the hovered pending row. `.commit:hover` paints
    * `list-hoverBackground`, which is lighter than the resting row; at the
-   * resting pending opacity the meta line falls below AA there. A real CDP
+   * resting pending opacity the meta line fails 4.5:1 there. A real CDP
    * pointer move is required because a synthetic `mouseenter` does not make
    * `:hover` match.
    */
@@ -638,7 +746,7 @@ const scenarios = {
 
   /**
    * K3: a selected row at rest. The selection surface is dimmer than the list,
-   * so the meta line was below AA there even though the subject passed.
+   * so the meta line failed 4.5:1 there even though the subject passed.
    */
   selected: async (page) => {
     await page.render(baseState);
@@ -1760,6 +1868,200 @@ function windowProbe(page, expression) {
 }
 
 /**
+ * The single implementation of CSS colour compositing used by both the in-page
+ * probes and the Node tests.
+ *
+ * Two distortions this exists to prevent:
+ *
+ * 1. A `background-image` (a gradient on `.file-actions`, the ruled line in the
+ *    compose body) is not a flat colour. The old probe read only
+ *    `backgroundColor`, so it looked straight through the gradient to the parent
+ *    surface and reported a background the user never sees. We evaluate every
+ *    declared colour stop and report the least readable one as an ADVISORY.
+ *    That value is not the painted pixel: Chromium can interpolate a middle
+ *    colour that neither endpoint represents (white-to-black gives a mid grey),
+ *    so the entry is marked `approximate` and is never counted as a definite
+ *    AA pass or fail. The summary reports these nodes as "not judged" and does
+ *    not print a below-threshold count for them; the worst declared stop is
+ *    labelled advisory only. When the image cannot be parsed we keep the flat
+ *    fill but still mark it, so a review never mistakes the fallback colour for
+ *    the painted one.
+ * 2. Group `opacity` applies to the whole group, not only to the text. Inside
+ *    an `opacity:.8` group with its own fill, both that fill and the text move
+ *    80% toward the surface behind the group. The old formula dimmed only the
+ *    foreground and kept the fill at full strength, over-reporting contrast.
+ *
+ * The function is embedded in probes with `Function#toString`, so it must be
+ * self-contained and must not contain template literals.
+ */
+function auditColorMath() {
+  const parse = (value) => {
+    if (typeof value !== "string") return null;
+    const match = /rgba?\(([^)]+)\)/.exec(value);
+    if (!match) return null;
+    const parts = match[1].split(",").map((part) => parseFloat(part.trim()));
+    if (parts.length < 3 || !parts.slice(0, 3).every(Number.isFinite)) return null;
+    return {
+      r: parts[0],
+      g: parts[1],
+      b: parts[2],
+      a: parts.length > 3 && Number.isFinite(parts[3]) ? Math.max(0, Math.min(1, parts[3])) : 1,
+    };
+  };
+  // Source-over in straight (non-premultiplied) alpha.
+  const over = (top, bottom) => {
+    const a = top.a + bottom.a * (1 - top.a);
+    if (a <= 0) return { r: 0, g: 0, b: 0, a: 0 };
+    return {
+      r: (top.r * top.a + bottom.r * bottom.a * (1 - top.a)) / a,
+      g: (top.g * top.a + bottom.g * bottom.a * (1 - top.a)) / a,
+      b: (top.b * top.a + bottom.b * bottom.a * (1 - top.a)) / a,
+      a,
+    };
+  };
+  const opaque = (colour) => (colour.a >= 1 ? colour : over(colour, { r: 255, g: 255, b: 255, a: 1 }));
+  const channel = (value) => {
+    const scaled = value / 255;
+    return scaled <= 0.03928 ? scaled / 12.92 : Math.pow((scaled + 0.055) / 1.055, 2.4);
+  };
+  const luminance = (colour) => 0.2126 * channel(colour.r) + 0.7152 * channel(colour.g) + 0.0722 * channel(colour.b);
+  const ratio = (first, second) => {
+    const l1 = luminance(opaque(first));
+    const l2 = luminance(opaque(second));
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const rgb = (colour) =>
+    "rgb(" + Math.round(colour.r) + ", " + Math.round(colour.g) + ", " + Math.round(colour.b) + ")";
+  // A computed gradient serialises its colours as rgb()/rgba(); an SVG or
+  // bitmap url() has no colour stop and therefore stays unparseable, which is
+  // exactly the case the `approximate` flag has to surface. Parsing every stop
+  // (not just the first) matters because a black text over a gradient from
+  // rgb(200,100,50) to black is unreadable at one end even though the first
+  // stop looks like a pass.
+  const colorStops = (image) => {
+    if (typeof image !== "string" || !image || image === "none") return [];
+    const stops = [];
+    const pattern = /(?:rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})/g;
+    let colour;
+    while ((colour = pattern.exec(image))) {
+      const parsed = parse(colour[0]);
+      if (parsed) stops.push(parsed);
+    }
+    return stops;
+  };
+  const layerOf = (style) => {
+    const colour = parse(style.backgroundColor) || { r: 0, g: 0, b: 0, a: 0 };
+    const image = style.backgroundImage;
+    const hasImage = typeof image === "string" && image !== "" && image !== "none";
+    const stops = hasImage ? colorStops(image) : [];
+    // background-color is painted below background-image, so each stop is
+    // composited over the element's own fill, producing every candidate layer
+    // the image can show at a given pixel.
+    const layers = stops.length ? stops.map((stop) => over(stop, colour)) : [colour];
+    return { layers, hasImage, stopCount: stops.length };
+  };
+  const styleOf = (getStyle) => getStyle || ((node) => getComputedStyle(node));
+  /** Painted chain, outermost first, with each node's own background layers. */
+  const chainOf = (el, getStyle) => {
+    const get = styleOf(getStyle);
+    const chain = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const style = get(node);
+      const opacity = parseFloat(style.opacity);
+      const { layers, hasImage, stopCount } = layerOf(style);
+      chain.push({
+        layers,
+        hasImage,
+        stopCount,
+        opacity: Number.isFinite(opacity) ? Math.max(0, Math.min(1, opacity)) : 1,
+      });
+    }
+    return chain.reverse();
+  };
+  /**
+   * Every concrete painted chain a gradient can produce at the text pixel.
+   * A node without an image contributes one layer; a gradient contributes one
+   * candidate per colour stop. Nested gradients are combined, not averaged.
+   */
+  const candidateChains = (chain) => {
+    let combos = [[]];
+    for (const node of chain) {
+      const next = [];
+      for (const prefix of combos) {
+        for (const layer of node.layers) next.push([...prefix, { ...node, layer }]);
+      }
+      combos = next;
+    }
+    return combos;
+  };
+  const BASE = { r: 255, g: 255, b: 255, a: 1 };
+  /**
+   * Render the group formed by `chain[index..]` at the text pixel. A group is
+   * painted onto a transparent canvas (its own fill, then its children), and
+   * the element's opacity scales that whole canvas before it is composited
+   * over the parent surface.
+   */
+  const groupPixel = (chain, index, targetLayer) => {
+    const node = chain[index];
+    const deeper = index === chain.length - 1 ? targetLayer : over(groupPixel(chain, index + 1, targetLayer), node.layer);
+    return { r: deeper.r, g: deeper.g, b: deeper.b, a: deeper.a * node.opacity };
+  };
+  const composite = (chain, targetLayer) => over(groupPixel(chain, 0, targetLayer), BASE);
+  const rawSurface = (chain) => {
+    let surface = BASE;
+    for (const node of chain) surface = over(node.layer, surface);
+    return surface;
+  };
+  /**
+   * Effective background and text colour as the user sees them, plus the raw
+   * contrast that ignores ancestor opacity (kept so an opacity regression can
+   * still be told apart from a pair regression).
+   */
+  const analyzeText = (el, getStyle) => {
+    const chain = chainOf(el, getStyle);
+    const style = styleOf(getStyle)(el);
+    const fg = parse(style.color) || { r: 0, g: 0, b: 0, a: 1 };
+    let worst = null;
+    for (const painted of candidateChains(chain)) {
+      const last = painted[painted.length - 1].layer;
+      const background = composite(painted, last);
+      const text = composite(painted, over(fg, last));
+      const rawBackground = rawSurface(painted);
+      const candidate = {
+        background,
+        contrast: Number(ratio(over(fg, rawBackground), rawBackground).toFixed(2)),
+        effectiveContrast: Number(ratio(text, background).toFixed(2)),
+      };
+      // Among the declared stops, pick the one that leaves the text least
+      // readable. This is an advisory lower bound for review, not the pixel
+      // Chromium paints between stops. Effective contrast is what users see;
+      // raw only breaks an exact tie so the reported pair is deterministic.
+      if (
+        !worst ||
+        candidate.effectiveContrast < worst.effectiveContrast ||
+        (candidate.effectiveContrast === worst.effectiveContrast && candidate.contrast < worst.contrast)
+      ) {
+        worst = candidate;
+      }
+    }
+    const opacity = chain.reduce((alpha, node) => alpha * node.opacity, 1);
+    const approximate = chain.some((node) => node.hasImage);
+    return {
+      color: style.color,
+      background: rgb(worst.background),
+      backgroundApproximate: approximate,
+      // Number of colour stops behind the worst candidate. Zero means the
+      // image was unparseable and only the flat fill is known.
+      backgroundStops: chain.reduce((total, node) => total + (node.hasImage ? node.stopCount : 0), 0),
+      opacity: Number(opacity.toFixed(3)),
+      contrast: worst.contrast,
+      effectiveContrast: worst.effectiveContrast,
+    };
+  };
+  return { parse, over, ratio, rgb, colorStops, chainOf, analyzeText };
+}
+
+/**
  * The text-node metric the audit reports, as an expression that can be embedded
  * in a larger probe object. It returns both the raw contrast and the effective
  * contrast after every ancestor `opacity`, because a pending row is dimmed by a
@@ -1767,54 +2069,20 @@ function windowProbe(page, expression) {
  */
 function textStyleExpression(selector) {
   return `(() => {
+    const M = (${auditColorMath.toString()})();
     const el = document.querySelector(${JSON.stringify(selector)});
     if (!el) return null;
-    const parse = (value) => {
-      const m = value.match(/rgba?\\(([^)]+)\\)/);
-      if (!m) return null;
-      const parts = m[1].split(",").map((p) => parseFloat(p.trim()));
-      return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
-    };
-    const blend = (fg, bg) => fg.a >= 1 ? fg : {
-      r: fg.r * fg.a + bg.r * (1 - fg.a),
-      g: fg.g * fg.a + bg.g * (1 - fg.a),
-      b: fg.b * fg.a + bg.b * (1 - fg.a),
-      a: 1,
-    };
-    const channel = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
-    const lum = (c) => 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
-    const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
-    // Composite every painted ancestor layer, outermost first. Returning the
-    // first translucent layer would treat a 10% HC fill as if it were opaque
-    // and report white-on-white where the browser paints white-on-black.
-    const background = (node) => {
-      const layers = [];
-      for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
-        const bg = parse(getComputedStyle(current).backgroundColor);
-        if (bg && bg.a > 0) layers.push(bg);
-      }
-      let surface = { r: 255, g: 255, b: 255, a: 1 };
-      for (let index = layers.length - 1; index >= 0; index--) surface = blend(layers[index], surface);
-      return surface;
-    };
-    const opacity = (node) => {
-      let alpha = 1;
-      for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
-        const value = parseFloat(getComputedStyle(current).opacity);
-        if (!Number.isNaN(value)) alpha *= value;
-      }
-      return alpha;
-    };
-    const fg = parse(getComputedStyle(el).color);
-    const bg = background(el);
-    const groupOpacity = opacity(el);
+    const style = getComputedStyle(el);
+    const metrics = M.analyzeText(el);
     return {
       text: el.textContent.trim().slice(0, 48),
-      color: getComputedStyle(el).color,
-      background: "rgb(" + Math.round(bg.r) + ", " + Math.round(bg.g) + ", " + Math.round(bg.b) + ")",
-      opacity: Number(groupOpacity.toFixed(3)),
-      contrast: Number(ratio(blend(fg, bg), bg).toFixed(2)),
-      effectiveContrast: Number(ratio(blend({ ...fg, a: fg.a * groupOpacity }, bg), bg).toFixed(2)),
+      color: style.color,
+      background: metrics.background,
+      backgroundApproximate: metrics.backgroundApproximate,
+      backgroundStops: metrics.backgroundStops,
+      opacity: metrics.opacity,
+      contrast: metrics.contrast,
+      effectiveContrast: metrics.effectiveContrast,
     };
   })()`;
 }
@@ -2609,53 +2877,106 @@ const composeScenarios = {
 // ---------------------------------------------------------------- driver
 
 /**
+ * The semantic bucket a text node belongs to. The point of the split is that a
+ * single failure number is not actionable: an 8px author initial, a drag glyph
+ * and a disabled menu label have different rules and different owners.
+ *
+ * Criteria (each one is a DOM fact, not a guess about intent):
+ *   - disabled: the nearest control-like ancestor has `disabled`/
+ *     `aria-disabled="true"`/`.disabled`, or the painted cursor is
+ *     `not-allowed`. Reported separately under the project's own policy;
+ *     WCAG 1.4.3 exempts inactive controls, so it is not part of the AA count.
+ *   - functional-glyph: a control the user operates, not decoration. `draggable`,
+ *     a `grab`/`grabbing`/`move` cursor, or the known `.grip`/`.dir-arrow`
+ *     handles qualify even when the host marks the glyph `aria-hidden`; the
+ *     pointer target is the drag affordance. Judged at 3:1 and never exempted.
+ *   - file-state: a status letter (`M`/`U`/`D`/`A`/`R`) is text the user reads,
+ *     not a glyph. It is judged at the text threshold even though it is one
+ *     character and has an `aria-label`/`title`: those names are not visible
+ *     to a low-vision user looking at the letter.
+ *   - aria-hidden text: a node or ancestor is `aria-hidden="true"` or carries
+ *     `role="presentation"`/`role="none"` but still has visible text. It is
+ *     judged as static text (never silently treated as decoration) and counted
+ *     separately as a `visible-aria-hidden` accessibility warning.
+ *   - decorative: an aria-hidden/presentation node with no visible text. It is
+ *     excluded from the AA verdict. Any functional node that is intentionally
+ *     excluded must be printed explicitly in the summary.
+ *   - non-text: a true glyph, icon or dot. Judged at 3:1. A node is a glyph
+ *     when it has at most two code points, is not CJK, and is either
+ *     `role="img"`, purely non-alphanumeric, or a compact (<=26x22) box whose
+ *     accessible name/title differs from the glyph it shows.
+ *   - interactive-text: text inside a link, button, menu item, option, tab,
+ *     checkbox/radio/switch, combobox or tree item.
+ *   - static-text: every other visible text node.
+ *
+ * There is deliberately no "unclassified" bucket. The probe only collects
+ * elements with their own non-empty text, and every such element falls into
+ * one of the rules above, so a fallback would be dead code that manufactures a
+ * meaningless completeness claim. If a future probe collects nodes without
+ * text, it must add a real residual bucket here.
+ */
+function classifyAuditEntry(entry) {
+  const text = typeof entry.text === "string" ? entry.text.trim() : "";
+  // Labels also carry the class (`span.file-state.file-state-delete`), so old
+  // audit JSON and a direct classifier call work even without `className`.
+  const classes = `${entry.className || ""} ${entry.label || ""}`.split(/[\s.]+/).filter(Boolean);
+  let points = 0;
+  for (const _ of text) points++;
+  const symbolOnly = points > 0 && !/[\p{L}\p{N}\s]/u.test(text);
+  if (entry.disabled) return "disabled";
+  // Cursor is inherited, so `grabbing` also appears on the subject/meta text
+  // while a row is dragged. Only a glyph-shaped cursor target (⋮⋮, ↔, …) is a
+  // functional handle; the row's prose remains text.
+  const dragCursor = /(?:^| )(?:grab|grabbing|move)(?: |$)/i.test(String(entry.cursor || ""));
+  const functional = classes.includes("grip")
+    || classes.includes("dir-arrow")
+    || entry.draggable
+    || (dragCursor && symbolOnly);
+  if (functional) return "functional-glyph";
+  if (classes.some((name) => name === "file-state" || name.startsWith("file-state-"))) {
+    return entry.interactive ? "interactive-text" : "static-text";
+  }
+  // `aria-hidden` is not a synonym for decorative. Visible explanatory copy
+  // (the pending-boundary line, the empty-search hint) is read on screen and
+  // must still meet the text threshold; the summary counts it separately as an
+  // accessibility warning instead of dropping it into the excluded bucket.
+  if (entry.ariaHidden || entry.presentation) return text ? "static-text" : "decorative";
+  const cjk = /[㐀-鿿豈-﫿]/.test(text);
+  const compact = entry.width <= 26 && entry.height <= 22;
+  const named = Boolean(
+    (entry.ariaLabel && entry.ariaLabel !== text) || (entry.title && entry.title !== text)
+  );
+  const glyph = points > 0 && points <= 2 && !cjk && (entry.role === "img" || symbolOnly || (compact && named));
+  if (entry.role === "img" || glyph) return "non-text";
+  if (entry.interactive) return "interactive-text";
+  return "static-text";
+}
+
+const AUDIT_CATEGORIES = [
+  "interactive-text",
+  "static-text",
+  "non-text",
+  "functional-glyph",
+  "disabled",
+  "decorative",
+];
+
+/**
  * In-page metrics probe. A screenshot shows that contrast looks wrong; this
  * says by how much, which is what a review report has to cite. Contrast is
- * computed against the nearest painted ancestor because the stylesheet paints
- * backgrounds on several layers (row, section, panel).
+ * computed against the composited painted stack, because the stylesheet paints
+ * backgrounds on several layers (row, section, panel) and group opacity dims
+ * both the text and the group's own fill.
  */
 const AUDIT_PROBE = `(() => {
-  const parse = (value) => {
-    const m = value.match(/rgba?\\(([^)]+)\\)/);
-    if (!m) return null;
-    const parts = m[1].split(",").map((p) => parseFloat(p.trim()));
-    return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
-  };
-  const blend = (fg, bg) => fg.a >= 1 ? fg : {
-    r: fg.r * fg.a + bg.r * (1 - fg.a),
-    g: fg.g * fg.a + bg.g * (1 - fg.a),
-    b: fg.b * fg.a + bg.b * (1 - fg.a),
-    a: 1,
-  };
-  const channel = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
-  const lum = (c) => 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
-  const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
-  // Composite every painted ancestor layer, outermost first. Returning the
-  // first translucent layer would treat a 10% HC fill as if it were opaque and
-  // report white-on-white where the browser paints white-on-black.
-  const background = (el) => {
-    const layers = [];
-    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-      const bg = parse(getComputedStyle(node).backgroundColor);
-      if (bg && bg.a > 0) layers.push(bg);
-    }
-    let surface = { r: 255, g: 255, b: 255, a: 1 };
-    for (let index = layers.length - 1; index >= 0; index--) surface = blend(layers[index], surface);
-    return surface;
-  };
-  // Group opacity is applied after the subtree is painted, so a text node inside
-  // an element with opacity 0.62 is composited at 62% over the surface behind
-  // the group. The plain contrast field multiplies only the colour's own alpha
-  // and therefore over-reports such text; effectiveContrast folds in every
-  // ancestor opacity on the way up to the background.
-  const cumulativeOpacity = (el) => {
-    let alpha = 1;
-    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-      const opacity = parseFloat(getComputedStyle(node).opacity);
-      if (!Number.isNaN(opacity)) alpha *= opacity;
-    }
-    return alpha;
-  };
+  const M = (${auditColorMath.toString()})();
+  const classifyAuditEntry = ${classifyAuditEntry.toString()};
+  const controlSelector = [
+    "button", "input", "select", "textarea", "a", "summary", "label[for]",
+    '[role="button"]', '[role="menuitem"]', '[role="option"]', '[role="tab"]',
+    '[role="checkbox"]', '[role="radio"]', '[role="switch"]', '[role="combobox"]',
+    '[role="link"]', '[role="treeitem"]',
+  ].join(", ");
   const label = (el) => {
     if (el.id) return "#" + el.id;
     const cls = (el.className || "").toString().split(/\\s+/).filter(Boolean).slice(0, 2).join(".");
@@ -2669,18 +2990,48 @@ const AUDIT_PROBE = `(() => {
     if (!own) continue;
     const style = getComputedStyle(el);
     if (style.visibility === "hidden" || style.display === "none") continue;
+    const metrics = M.analyzeText(el);
     // A collapsed file-action group sets opacity:0 on an ancestor; its text
     // nodes are still "visible" to querySelectorAll but paint nothing. Counting
     // them as failures drowned the real defects (610 of 621 HC effective
     // failures). Report them as a separate hidden bucket instead.
-    const opacity = cumulativeOpacity(el);
-    if (opacity === 0) { hidden++; continue; }
+    if (metrics.opacity === 0) { hidden++; continue; }
     const rect = el.getBoundingClientRect();
     if (!rect.width || !rect.height) continue;
-    const fg = parse(style.color);
-    if (!fg) continue;
-    const bg = background(el);
-    const effectiveFg = blend({ ...fg, a: fg.a * opacity }, bg);
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const ariaLabel = el.getAttribute("aria-label") || "";
+    const title = el.getAttribute("title") || "";
+    // cursor is inherited, so a text node inside a disabled button reports
+    // "not-allowed" without needing to reinterpret the disabled palette.
+    const disabledHost = el.closest('[disabled], [aria-disabled="true"], .item.disabled');
+    let disabled = style.cursor === "not-allowed";
+    if (disabledHost) {
+      const tag = disabledHost.tagName.toLowerCase();
+      const hostRole = (disabledHost.getAttribute("role") || "").toLowerCase();
+      disabled = disabled
+        || ["button", "input", "select", "textarea", "option"].includes(tag)
+        || ["menuitem", "option", "button", "tab", "checkbox", "radio", "switch"].includes(hostRole);
+    }
+    const facts = {
+      label: label(el),
+      text: own.slice(0, 40),
+      tag: el.tagName.toLowerCase(),
+      className: (el.className || "").toString(),
+      role,
+      ariaLabel,
+      title,
+      ariaHidden: !!el.closest('[aria-hidden="true"]'),
+      presentation: !!el.closest('[role="presentation"], [role="none"]'),
+      disabled,
+      interactive: !!el.closest(controlSelector),
+      // A drag handle can be aria-hidden and still be the only pointer
+      // affordance for reordering; the classifier must not call it decor.
+      draggable: el.draggable === true || !!el.closest('[draggable="true"]'),
+      cursor: style.cursor,
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+      fontSize: parseFloat(style.fontSize),
+    };
     // A scroll container is asked to clip by the stylesheet; only unrequested
     // overflow is a layout defect, matching the ellipsis exemption below. This
     // deliberately covers every scroll container, including the pre-existing
@@ -2688,18 +3039,21 @@ const AUDIT_PROBE = `(() => {
     // C4 bounded; both are purposeful overflow rather than a clipped label.
     const scrolls = ["auto", "scroll"].includes(style.overflowY) || ["auto", "scroll"].includes(style.overflowX);
     found.push({
-      label: label(el),
-      text: own.slice(0, 40),
-      fontSize: parseFloat(style.fontSize),
+      ...facts,
+      category: classifyAuditEntry(facts),
       color: style.color,
-      background: "rgb(" + Math.round(bg.r) + ", " + Math.round(bg.g) + ", " + Math.round(bg.b) + ")",
-      contrast: Number(ratio(blend(fg, bg), bg).toFixed(2)),
+      background: metrics.background,
+      // A declared gradient stop is an approximation; an unparseable
+      // background-image keeps the flat fill but is still flagged.
+      backgroundApproximate: metrics.backgroundApproximate,
+      // Kept in the audit JSON so a reviewer can see how many declared stops
+      // fed the advisory value. Zero means the image was unparseable.
+      backgroundStops: metrics.backgroundStops,
+      contrast: metrics.contrast,
       // Foreground alpha after every ancestor opacity; 1 means no opacity group
       // sits between this text node and the surface it is painted on.
-      effectiveOpacity: Number(opacity.toFixed(3)),
-      effectiveContrast: Number(ratio(effectiveFg, bg).toFixed(2)),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
+      effectiveOpacity: metrics.opacity,
+      effectiveContrast: metrics.effectiveContrast,
       left: Math.round(rect.left),
       right: Math.round(rect.right),
       // The icon box is sized by the stylesheet and the glyph is sized by the
@@ -3239,6 +3593,216 @@ function startServer(html, assets) {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, port: server.address().port })));
 }
 
+// ------------------------------------------------------------- audit summary
+
+/**
+ * AA thresholds by bucket. Non-text and functional glyphs (controls the user
+ * operates) are judged at the graphical-object threshold of 3:1; text at
+ * 4.5:1, or 3:1 when it is large (>=24px). Disabled controls and decorative
+ * nodes are counted outside the AA verdict; see their summary lines.
+ */
+function auditThreshold(entry) {
+  if (entry.category === "non-text" || entry.category === "functional-glyph") return 3;
+  return entry.fontSize >= 24 ? 3 : 4.5;
+}
+
+/**
+ * What the audit can actually conclude for one node. A gradient background is
+ * never a definite pass or fail: the pixel between two stops can be worse than
+ * either stop, so it goes to the pixel-review bucket. Disabled controls are
+ * excluded by the project's policy (WCAG 1.4.3 inactive-control exemption), and
+ * decorations are not content. Everything else is a real AA verdict.
+ */
+function auditVerdict(entry) {
+  if (entry.category === "decorative") return "excluded-decorative";
+  if (entry.category === "disabled") return "excluded-disabled-policy";
+  if (entry.backgroundApproximate) return "needs-pixel-review";
+  return entry.effectiveContrast < auditThreshold(entry) ? "fail" : "pass";
+}
+
+function categoryCounts(entries) {
+  const counts = {};
+  for (const category of AUDIT_CATEGORIES) {
+    counts[category] = { total: 0, failRaw: 0, failEffective: 0, notJudged: 0 };
+  }
+  for (const entry of entries) {
+    const bucket = counts[entry.category];
+    if (!bucket) throw new Error(`audit entry has unknown category: ${entry.category}`);
+    bucket.total += 1;
+    if (entry.category === "decorative") continue;
+    if (entry.backgroundApproximate) {
+      bucket.notJudged += 1;
+      continue;
+    }
+    if (entry.contrast < auditThreshold(entry)) bucket.failRaw += 1;
+    if (entry.effectiveContrast < auditThreshold(entry)) bucket.failEffective += 1;
+  }
+  return counts;
+}
+
+/** Total and failure counts for a subset of definite (non-approximate) entries. */
+function bucketCounts(entries) {
+  return {
+    total: entries.length,
+    failRaw: entries.filter((element) => element.contrast < auditThreshold(element)).length,
+    failEffective: entries.filter((element) => element.effectiveContrast < auditThreshold(element)).length,
+  };
+}
+
+/**
+ * Approximate backgrounds are not judged at all. A stop value can be useful for
+ * a reviewer, but it is only the least readable DECLARED stop: Chromium may
+ * interpolate a worse pixel between two stops, so it must never be presented as
+ * a verdict or a below-threshold count.
+ */
+function approximateCounts(entries) {
+  return {
+    total: entries.length,
+    worstStopContrast: entries.length
+      ? Math.min(...entries.map((element) => element.effectiveContrast))
+      : null,
+  };
+}
+
+/**
+ * Aggregate audit.json into the numbers a review quotes. Exported so the
+ * classification, thresholds and gradient counter are tested without a browser.
+ *
+ * Text (4.5:1), non-text/functional (3:1) and disabled (project policy, not AA)
+ * are separate numbers on purpose; one combined AA failure total would mix two
+ * thresholds and imply that functional glyph failures are unreadable body copy.
+ *
+ * `expectedThemes` must be the themes the invocation asked for. When one is
+ * missing the summary says so explicitly and the aggregate line is labelled
+ * partial; a failed theme must never leave a complete-looking four-theme table.
+ */
+function summarizeAudit(auditResults, expectedThemes = []) {
+  const all = auditResults.flatMap((shot) =>
+    shot.elements.map((element) => ({
+      ...element,
+      category: element.category || classifyAuditEntry(element),
+      theme: shot.theme,
+      scenario: shot.scenario,
+    }))
+  );
+  const approximate = all.filter((element) => element.backgroundApproximate);
+  const needsPixelReview = approximate.filter((element) => element.category !== "decorative");
+  const decorative = all.filter((element) => element.category === "decorative");
+  const disabledEntries = all.filter(
+    (element) => element.category === "disabled" && !element.backgroundApproximate
+  );
+  // Approximate-background nodes are not definite judgments, and disabled nodes
+  // are reported under the project's own policy; neither belongs in AA totals.
+  const definite = all.filter(
+    (element) => element.category !== "decorative"
+      && element.category !== "disabled"
+      && !element.backgroundApproximate
+  );
+  const textEntries = definite.filter(
+    (element) => element.category === "interactive-text" || element.category === "static-text"
+  );
+  const nonTextEntries = definite.filter(
+    (element) => element.category === "non-text" || element.category === "functional-glyph"
+  );
+  const visibleAriaHidden = (entries) => entries.filter(
+    (element) => element.category === "static-text"
+      && (element.ariaHidden || element.presentation)
+      && typeof element.text === "string"
+      && element.text.trim() !== ""
+  ).length;
+  const clipped = all.filter((element) => element.clipped);
+  const overflowing = all.filter((element) => element.overflowsViewport);
+  const hidden = auditResults.reduce((total, shot) => total + (shot.hidden || 0), 0);
+  const themes = {};
+  for (const theme of [...new Set(auditResults.map((shot) => shot.theme))]) {
+    const shots = auditResults.filter((shot) => shot.theme === theme);
+    const entries = all.filter((element) => element.theme === theme);
+    const review = needsPixelReview.filter((element) => element.theme === theme);
+    themes[theme] = {
+      total: entries.length,
+      hidden: shots.reduce((total, shot) => total + (shot.hidden || 0), 0),
+      text: bucketCounts(textEntries.filter((element) => element.theme === theme)),
+      nonText: bucketCounts(nonTextEntries.filter((element) => element.theme === theme)),
+      approximate: approximate.filter((element) => element.theme === theme).length,
+      needsPixelReview: approximateCounts(review),
+      disabled: bucketCounts(disabledEntries.filter((element) => element.theme === theme)),
+      visibleAriaHidden: visibleAriaHidden(entries),
+      categories: categoryCounts(entries),
+    };
+  }
+  const presentThemes = Object.keys(themes);
+  const missingThemes = expectedThemes.filter((theme) => !themes[theme] || themes[theme].total === 0);
+  return {
+    total: all.length,
+    all,
+    text: bucketCounts(textEntries),
+    nonText: bucketCounts(nonTextEntries),
+    approximate,
+    needsPixelReview: approximateCounts(needsPixelReview),
+    disabled: bucketCounts(disabledEntries),
+    visibleAriaHidden: visibleAriaHidden(all),
+    decorativeTotal: decorative.length,
+    clipped,
+    overflowing,
+    hidden,
+    presentThemes,
+    missingThemes,
+    complete: missingThemes.length === 0,
+    categories: categoryCounts(all),
+    themes,
+  };
+}
+
+/** One line per theme: semantic bucket totals with the matching threshold. */
+function categorySummaryLine(counts) {
+  return AUDIT_CATEGORIES.map((category) => {
+    const bucket = counts[category];
+    if (category === "decorative") return `${category} ${bucket.total} (excluded)`;
+    if (category === "disabled") {
+      let suffix = ` (${bucket.failEffective} fail policy; outside AA)`;
+      if (bucket.notJudged) suffix += ` (${bucket.notJudged} not judged)`;
+      return `${category} ${bucket.total}${suffix}`;
+    }
+    const threshold = category === "non-text" || category === "functional-glyph" ? "< 3" : "< 4.5";
+    let suffix = ` (${bucket.failEffective} ${threshold})`;
+    if (bucket.notJudged) suffix += ` (${bucket.notJudged} not judged)`;
+    return `${category} ${bucket.total}${suffix}`;
+  }).join(" · ");
+}
+
+/**
+ * The canonical printed summary. Kept as a pure formatter so a test can assert
+ * that approximate backgrounds never acquire a definite "0 below" verdict.
+ */
+function formatAuditSummary(summary) {
+  const scope = summary.missingThemes.length
+    ? `partial (${summary.presentThemes.join(", ")})`
+    : "all themes";
+  const lines = [];
+  if (summary.missingThemes.length) {
+    lines.push(`AUDIT INCOMPLETE — no data for: ${summary.missingThemes.join(", ")}. The aggregate below covers only ${summary.presentThemes.join(", ")} and is NOT a complete four-theme result.`);
+  }
+  lines.push(`Audit ${scope}: ${summary.total} visible nodes (text, glyphs and controls) · ${summary.hidden} hidden (opacity:0) skipped · ${summary.clipped.length} clipped · ${summary.overflowing.length} overflowing the panel`);
+  lines.push(`  text < 4.5: ${summary.text.failEffective} (opacity-adjusted; raw ${summary.text.failRaw}) · non-text/functional < 3: ${summary.nonText.failEffective} (raw ${summary.nonText.failRaw}) · disabled policy: ${summary.disabled.failEffective} (raw ${summary.disabled.failRaw}; outside AA)`);
+  const worstStop = summary.needsPixelReview.worstStopContrast === null
+    ? "n/a"
+    : summary.needsPixelReview.worstStopContrast.toFixed(2);
+  const reviewNoun = summary.needsPixelReview.total === 1 ? "node" : "nodes";
+  lines.push(`  needs pixel review: ${summary.needsPixelReview.total} ${reviewNoun} not judged (approximate background); worst stop contrast ${worstStop} (advisory, not a verdict)`);
+  lines.push(`  visible-aria-hidden: ${summary.visibleAriaHidden} aria-hidden/presentation text nodes judged as text (accessibility warning, not excluded)`);
+  lines.push(`  excluded: ${summary.decorativeTotal} decorative (no visible text) · ${summary.disabled.total} disabled controls (project policy; WCAG 1.4.3 inactive-control exemption)`);
+  lines.push(`  ${scope}: ${categorySummaryLine(summary.categories)}`);
+  for (const [themeName, theme] of Object.entries(summary.themes)) {
+    const advisory = theme.needsPixelReview.worstStopContrast === null
+      ? "n/a"
+      : theme.needsPixelReview.worstStopContrast.toFixed(2);
+    lines.push(`${themeName}: ${theme.total} visible · text < 4.5: ${theme.text.failEffective} · non-text/functional < 3: ${theme.nonText.failEffective} · disabled policy: ${theme.disabled.failEffective} · not judged (approx): ${theme.needsPixelReview.total} · visible-aria-hidden: ${theme.visibleAriaHidden} · hidden ${theme.hidden}`);
+    lines.push(`  worst stop contrast ${advisory} (advisory, not a verdict) · ${categorySummaryLine(theme.categories)}`);
+  }
+  lines.push("Contrast verdicts read effectiveContrast (ancestor opacity included). Approximate backgrounds are never a pass or a fail; their stop value is advisory only.");
+  return lines.join("\n");
+}
+
 // ---------------------------------------------------------------- main
 
 async function renderTheme(themeName, chromePort, profile, defaults) {
@@ -3350,6 +3914,15 @@ const main = async () => {
   if (!vscodeRoot) throw new Error("VS Code not found; set VSCODE_APP_PATH to its `resources/app` directory");
   fs.mkdirSync(outDir, { recursive: true });
   const defaults = readColorDefaults();
+  if (args.includes("--write-fixture")) {
+    const fixture = buildTokenFixture(defaults);
+    fs.mkdirSync(path.dirname(TOKEN_FIXTURE), { recursive: true });
+    fs.writeFileSync(TOKEN_FIXTURE, JSON.stringify(fixture, null, 2) + "\n");
+    const tokenCount = Object.keys(fixture.themes[Object.keys(fixture.themes)[0]].tokens).length;
+
+    console.log(`Wrote ${path.relative(root, TOKEN_FIXTURE)} (${tokenCount} tokens x ${Object.keys(fixture.themes).length} themes, source: ${fixture.source.productName} ${fixture.source.version})`);
+    return;
+  }
   if (args.includes("--tokens")) {
     for (const themeName of themes) {
       const vars = themeVariables(themeName, defaults);
@@ -3368,32 +3941,27 @@ const main = async () => {
   }
   if (auditResults.length) {
     fs.writeFileSync(path.join(outDir, "audit.json"), JSON.stringify(auditResults, null, 2));
-    const all = auditResults.flatMap((shot) => shot.elements.map((el) => ({ ...el, theme: shot.theme, scenario: shot.scenario })));
-    // WCAG AA: 4.5:1 for body text, 3:1 for large text (>=18.66px bold or >=24px).
-    const threshold = (el) => el.fontSize >= 24 ? 3 : 4.5;
-    const below = all.filter((el) => el.contrast < threshold(el));
-    // Text inside an opacity group is only as readable as its effective
-    // contrast. Report that separately: the raw field above ignores ancestor
-    // opacity, so an opacity regression can hide in a stable raw count.
-    const effectiveBelow = all.filter((el) => el.effectiveContrast < threshold(el));
-    const clipped = all.filter((el) => el.clipped);
-    const overflowing = all.filter((el) => el.overflowsViewport);
-    const hidden = auditResults.reduce((total, shot) => total + (shot.hidden || 0), 0);
-    console.log(`\nAudit: ${all.length} visible text nodes · ${below.length} below AA raw · ${effectiveBelow.length} below AA effective (ancestor opacity) · ${clipped.length} clipped · ${overflowing.length} overflowing the panel · ${hidden} hidden (opacity:0) skipped`);
-    for (const themeName of [...new Set(auditResults.map((shot) => shot.theme))]) {
-      const shots = auditResults.filter((shot) => shot.theme === themeName);
-      const texts = shots.flatMap((shot) => shot.elements);
-      const rawBelow = texts.filter((el) => el.contrast < threshold(el)).length;
-      const effective = texts.filter((el) => el.effectiveContrast < threshold(el)).length;
-      const themeHidden = shots.reduce((total, shot) => total + (shot.hidden || 0), 0);
-      console.log(`${themeName}: ${texts.length} visible · ${rawBelow} below AA raw · ${effective} below AA effective · ${themeHidden} hidden opacity:0 skipped`);
-    }
-    console.log("Contrast verdicts must read effectiveContrast: contrast ignores ancestor opacity (C5).");
+    const summary = summarizeAudit(auditResults, themes);
+    console.log(`\n${formatAuditSummary(summary)}`);
   }
   console.log(`\nWrote screenshots to ${outDir}`);
 };
 
-export { readColorDefaults, themeVariables, unresolvedDetails, unresolvedTokens };
+export {
+  readColorDefaults,
+  themeVariables,
+  unresolvedDetails,
+  unresolvedTokens,
+  buildTokenFixture,
+  auditColorMath,
+  classifyAuditEntry,
+  auditThreshold,
+  auditVerdict,
+  summarizeAudit,
+  formatAuditSummary,
+  AUDIT_CATEGORIES,
+  AUDIT_PROBE,
+};
 
 const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (invokedDirectly) {

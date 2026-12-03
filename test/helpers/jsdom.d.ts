@@ -11,6 +11,7 @@ declare module "jsdom" {
     runScripts?: "dangerously" | "outside-only";
     url?: string;
     pretendToBeVisual?: boolean;
+    beforeParse?: (window: Window & typeof globalThis) => void;
   }
 
   export class JSDOM {

@@ -614,59 +614,90 @@ test("inline toast body text uses the paired foreground", () => {
 });
 
 // -------------------------------------------- aria-disabled button (P2)
-interface DisabledTheme {
-  primaryFill: string;
-  secondaryFill: string;
-  tokens: Record<string, string>;
+/**
+ * The resolved token values, generated from the real VS Code theme JSONs and
+ * the workbench colour registry. `node scripts/ui-screenshot.mjs --tokens
+ * --write-fixture` rewrites this file; the values are not pinned in the test.
+ */
+interface TokenFixture {
+  source: { productName: string; version: string; generator: string };
+  themes: Record<string, { tokens: Record<string, string | null>; unresolved: { token: string; id: string; reason: string }[] }>;
 }
 
-// The fill is the surface the button actually paints: HC Black registers a
-// null button fill, so both variants fall through to the black banner.
-const disabledThemes: Record<string, DisabledTheme> = {
-  dark_modern: {
-    primaryFill: "#0078D4",
-    secondaryFill: "#313131",
-    tokens: {
-      "button-foreground": "#FFFFFF",
-      "button-secondaryForeground": "#CCCCCC",
-      foreground: "#CCCCCC",
-    },
-  },
-  light_modern: {
-    primaryFill: "#005FB8",
-    secondaryFill: "#E5E5E5",
-    tokens: {
-      "button-foreground": "#FFFFFF",
-      "button-secondaryForeground": "#3B3B3B",
-      foreground: "#3B3B3B",
-    },
-  },
-  hc_black: {
-    primaryFill: "#000000",
-    secondaryFill: "#000000",
-    tokens: {
-      "button-foreground": "#FFFFFF",
-      "button-secondaryForeground": "#FFFFFF",
-      foreground: "#FFFFFF",
-    },
-  },
-  hc_light: {
-    primaryFill: "#0F4A85",
-    secondaryFill: "#FFFFFF",
-    tokens: {
-      "button-foreground": "#FFFFFF",
-      "button-secondaryForeground": "#292929",
-      foreground: "#292929",
-    },
-  },
-};
+const tokenFixture: TokenFixture = JSON.parse(
+  fs.readFileSync(path.join(root, "test", "fixtures", "theme-tokens.json"), "utf8")
+);
 
+function fixtureTokens(theme: string): Record<string, string | null> {
+  const entry = tokenFixture.themes[theme];
+  assert.ok(entry, `the token fixture carries ${theme}`);
+  return entry.tokens;
+}
+
+/** A token value, or `null` when the host resolves it to nothing for this theme. */
+function tokenValue(theme: string, name: string): string | null {
+  const tokens = fixtureTokens(theme);
+  assert.ok(Object.prototype.hasOwnProperty.call(tokens, name), `${theme}: fixture has ${name}`);
+  return tokens[name];
+}
+
+function requiredToken(theme: string, name: string): string {
+  const value = tokenValue(theme, name);
+  assert.ok(typeof value === "string" && value.length > 0, `${theme}: ${name} resolves to a colour (got ${value})`);
+  return value;
+}
+
+function resolvedTokenMap(theme: string): Record<string, string> {
+  const resolved: Record<string, string> = {};
+  for (const [name, value] of Object.entries(fixtureTokens(theme))) {
+    if (typeof value === "string") resolved[name] = value;
+  }
+  return resolved;
+}
+
+/** CSS var() -> concrete token value; the fixture is keyed by full `--vscode-*` name. */
 function plainToken(value: string, theme: Record<string, string>): string {
   const match = /^var\((--vscode-[\w-]+)(?:,\s*(.+))?\)$/.exec(value.trim());
   if (!match) return value.trim();
-  const token = match[1].replace(/^--vscode-/, "");
-  if (Object.prototype.hasOwnProperty.call(theme, token)) return theme[token];
+  if (Object.prototype.hasOwnProperty.call(theme, match[1])) return theme[match[1]];
   return match[2] ? plainToken(match[2], theme) : value.trim();
+}
+
+interface CssColor {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+function parseCssColor(value: string): CssColor | undefined {
+  const hex = /^#([0-9a-fA-F]{3,8})$/.exec(value.trim());
+  if (hex) {
+    const raw = hex[1].length === 3 || hex[1].length === 4 ? [...hex[1]].map((part) => part + part).join("") : hex[1];
+    return {
+      r: parseInt(raw.slice(0, 2), 16),
+      g: parseInt(raw.slice(2, 4), 16),
+      b: parseInt(raw.slice(4, 6), 16),
+      a: raw.length === 8 ? parseInt(raw.slice(6, 8), 16) / 255 : 1,
+    };
+  }
+  const rgbMatch = /^rgba?\(([^)]+)\)$/.exec(value.trim());
+  if (!rgbMatch) return undefined;
+  const parts = rgbMatch[1].split(",").map((part) => parseFloat(part.trim()));
+  return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+}
+
+/** Source-over compositing, returned as `#rrggbb`. */
+function compositeOver(top: string, bottom: string): string {
+  const first = parseCssColor(top);
+  const second = parseCssColor(bottom);
+  assert.ok(first && second, `both colours parse (${top} over ${bottom})`);
+  const alpha = first.a + second.a * (1 - first.a);
+  assert.ok(alpha > 0, "the composited result is not fully transparent");
+  const channel = (a: number, b: number) => Math.round((a * first.a + b * second.a * (1 - first.a)) / alpha);
+  return `#${[channel(first.r, second.r), channel(first.g, second.g), channel(first.b, second.b)]
+    .map((part) => part.toString(16).padStart(2, "0"))
+    .join("")}`;
 }
 
 test("disabled aria buttons paint AA ink on the real fills in four themes", () => {
@@ -679,11 +710,19 @@ test("disabled aria buttons paint AA ink on the real fills in four themes", () =
   assert.match(primary ?? "", /--vscode-button-foreground/, "primary uses the ink paired with its fill");
   assert.match(secondary ?? "", /--vscode-button-secondaryForeground/, "secondary uses the paired foreground");
 
-  for (const [name, theme] of Object.entries(disabledThemes)) {
-    const primaryInk = plainToken(primary!, theme.tokens);
-    const secondaryInk = plainToken(secondary!, theme.tokens);
-    const primaryContrast = ratio(primaryInk, theme.primaryFill);
-    const secondaryContrast = ratio(secondaryInk, theme.secondaryFill);
+  const themesUnderTest = Object.keys(tokenFixture.themes);
+  assert.equal(themesUnderTest.length, 4, "the fixture carries all four themes");
+  for (const name of themesUnderTest) {
+    const theme = resolvedTokenMap(name);
+    // The fill is the surface the button actually paints. HC Black registers a
+    // null button fill, so both variants fall through to the sidebar surface.
+    const fallbackFill = requiredToken(name, "--vscode-sideBar-background");
+    const primaryFill = tokenValue(name, "--vscode-button-background") ?? fallbackFill;
+    const secondaryFill = tokenValue(name, "--vscode-button-secondaryBackground") ?? fallbackFill;
+    const primaryInk = plainToken(primary!, theme);
+    const secondaryInk = plainToken(secondary!, theme);
+    const primaryContrast = ratio(primaryInk, primaryFill);
+    const secondaryContrast = ratio(secondaryInk, secondaryFill);
     assert.ok(primaryContrast >= 4.5, `${name}: primary disabled ink ${primaryContrast.toFixed(2)} >= 4.5`);
     assert.ok(secondaryContrast >= 4.5, `${name}: secondary disabled ink ${secondaryContrast.toFixed(2)} >= 4.5`);
   }
@@ -705,16 +744,14 @@ test("a selected focused row gets a 2px ring distinct from the selection outline
 });
 
 // -------------------------------------- HC keyboard pickup vs focus (G5)
+// Both theme names and their body classes are structural; every colour comes
+// from the generated token fixture.
 const hcOutlineThemes = {
   hc_black: {
     bodyClasses: ["body.vscode-high-contrast"],
-    focusBorder: "#F38518",
-    pickupBackground: "#1A1A1A",
   },
   hc_light: {
     bodyClasses: ["body.vscode-high-contrast", "body.vscode-high-contrast-light"],
-    focusBorder: "#006BBD",
-    pickupBackground: "#E7EDF3",
   },
 };
 
@@ -750,9 +787,17 @@ test("HC keyboard pickup keeps a 2px ring distinct from ordinary 1px focus", () 
   for (const [name, theme] of Object.entries(hcOutlineThemes)) {
     assert.equal(outlineWidth(".commit:focus-visible", theme.bodyClasses), 1, `${name}: ordinary focus is 1px`);
     assert.equal(outlineWidth(".commit.keyboard-pickup", theme.bodyClasses), 2, `${name}: keyboard pickup is 2px`);
+    // The pickup row's own fill is `list.activeSelectionBackground`, which both
+    // HC themes register as null; the pointer/hover state that produced the
+    // measured frame painted the translucent list hover overlay over the
+    // sidebar surface. Compose that from the fixture instead of pinning it.
+    const focusBorder = requiredToken(name, "--vscode-focusBorder");
+    const hover = requiredToken(name, "--vscode-list-hoverBackground");
+    const sideBar = requiredToken(name, "--vscode-sideBar-background");
+    const pickupBackground = compositeOver(hover, sideBar);
     assert.ok(
-      ratio(theme.focusBorder, theme.pickupBackground) >= 3,
-      `${name}: the pickup ring stays visible on its fill`
+      ratio(focusBorder, pickupBackground) >= 3,
+      `${name}: the pickup ring stays visible on its fill (${ratio(focusBorder, pickupBackground).toFixed(2)})`
     );
   }
 });
@@ -828,4 +873,27 @@ test("the audit resolver registers every stylesheet token across alias and expre
   assert.equal(defaults["button.foreground"].hcLight, "#ffffff", "a spec constant resolves for every kind");
   assert.equal(defaults["input.foreground"].hcLight, "#404040", "a `var ` alias resolves by kind");
   assert.equal(defaults["terminal.ansiBrightCyan"].hcLight, "#404040", "terminal ANSI defaults are scanned");
+});
+
+test("the token resolver reads he.lightgrey and distinguishes a parse miss from an absent theme value", async () => {
+  const harness = await auditHarness();
+  const source = [
+    'V("editorRuler.foreground",{dark:"#5A5A5A",light:he.lightgrey,hcDark:he.white,hcLight:"#292929"},h(1))',
+    'V("ghost.token",{light:he.unknownColour,hcDark:null},h(2))',
+  ].join(";");
+  const defaults = await harness.readColorDefaults({ source });
+  assert.equal(defaults["editorRuler.foreground"].light, "#D3D3D3", "he.lightgrey resolves to the registry constant");
+  const details = harness.unresolvedDetails(
+    {},
+    defaults,
+    "light_modern",
+    "a{color:var(--vscode-ghost-token)}"
+  );
+  assert.deepEqual(details, [
+    {
+      token: "--vscode-ghost-token",
+      id: "ghost.token",
+      reason: "present-but-unresolved",
+    },
+  ]);
 });
