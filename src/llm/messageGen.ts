@@ -4,10 +4,21 @@ import { ChatMessage, LlmConfig, LlmRequestOptions, streamChat } from "./client"
 
 const BASE_PROMPT = `You are an expert software engineer writing a git commit message.
 Given the diff of a single commit, produce a concise, conventional commit message.
-Rules:
-- First line: a short imperative summary under 72 characters.
-- Optionally, a blank line then a body explaining what and why.
-- Output ONLY the commit message text. No code fences, no commentary.`;
+
+Output contract (strict):
+- Your entire reply is the commit message. Nothing before it, nothing after it.
+- The FIRST line is always the subject: a short imperative summary under 72 characters.
+- Optionally, a blank line, then a body explaining what changed and why.
+- Never wrap the message in Markdown code fences (no \`\`\` lines).
+- Never add labels such as "Subject:" or "Body:", never add a preamble like "Here is the commit message", and never add commentary, apologies, or sign-offs.
+- Additional user guidelines below refine the wording, language, and conventions; they never change this output contract.
+
+Correct shape:
+feat(storage): rename the status field
+
+Explain what changed and why.
+
+Wrong shapes: a \`\`\` fence around the message; a sentence introducing it; a labelled subject/body pair.`;
 
 /**
  * Returns the diff introduced by a single commit (parent..commit).
@@ -33,6 +44,156 @@ export async function getStagedDiff(cwd: string): Promise<string> {
 /** Diff of all working-tree changes vs HEAD (tracked files). */
 export async function getWorkingDiff(cwd: string): Promise<string> {
   return git(["diff", "HEAD", "--no-color"], { cwd });
+}
+
+/**
+ * Normalizes the text returned by the model before it reaches the Compose
+ * panel. Models regularly wrap the message in a Markdown fence, add a
+ * "Here is the commit message:" preamble, or label the parts; the panel splits
+ * on the first line, so a single leading fence turns the subject into "```"
+ * and pushes the real subject into the body. See the unit tests for the
+ * shapes this must preserve (a fenced code block *inside* a body is content).
+ */
+export function normalizeCommitMessage(text: string): string {
+  let value = text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+  value = trimBlankLines(value);
+
+  // Peel up to two wrapper layers: models occasionally fence a fenced answer.
+  for (let pass = 0; pass < 2; pass++) {
+    const lines = value.split("\n");
+    const bounds = fenceBounds(lines);
+    if (!bounds) {
+      // Unterminated opening fence: everything after it is the message.
+      const open = lines.findIndex((line) => fenceMarker(line) !== undefined);
+      if (open === 0) {
+        value = trimBlankLines(lines.slice(1).join("\n"));
+        continue;
+      }
+      break;
+    }
+    const inner = lines.slice(bounds.open + 1, bounds.close).join("\n");
+    const prefix = lines.slice(0, bounds.open);
+    const after = lines.slice(bounds.close + 1);
+    // A wrapper is only a wrapper when nothing meaningful follows it; a
+    // "Subject:" line followed by a body code fence and more prose is a real
+    // message, not an introduction plus a fenced answer.
+    const onlyBlankAfter = after.every((line) => !line.trim());
+    if (
+      inner.trim() &&
+      (bounds.open === 0 || (onlyBlankAfter && isPreamble(prefix)))
+    ) {
+      value = trimBlankLines(inner);
+      continue;
+    }
+    break;
+  }
+
+  // "Subject: …" / "Body: …" labels are not part of the message.
+  const labelled = value.split("\n");
+  labelled[0] = labelled[0].replace(/^(?:commit message|subject)\s*:\s*/i, "");
+  // A "Body:" label only belongs directly under the subject; the same words
+  // later in the message are content.
+  const bodyIndex = labelled.findIndex(
+    (line, index) => index > 0 && index <= 2 && /^body\s*:\s*/i.test(line)
+  );
+  if (bodyIndex > 0) {
+    const rest = labelled[bodyIndex].replace(/^body\s*:\s*/i, "");
+    if (rest.trim()) {
+      labelled[bodyIndex] = rest;
+    } else {
+      labelled.splice(bodyIndex, 1);
+    }
+  }
+  return trimBlankLines(labelled.join("\n"));
+}
+
+interface FenceMarker {
+  char: string;
+  length: number;
+  /** A line with an info string ("```js") opens a block; it never closes one. */
+  info: boolean;
+}
+
+/** A fence line: three or more backticks or tildes, optionally an info string. */
+function fenceMarker(line: string): FenceMarker | undefined {
+  // The info string may contain spaces ("``` text/plain"); a body line such as
+  // "```log.info(1);" is also a fence opener, which is how Markdown reads it.
+  const match = /^[ \t]*(`{3,}|~{3,})([ \t]*[^`~][^\n]*)?[ \t]*$/.exec(line);
+  if (!match) {
+    return undefined;
+  }
+  return {
+    char: match[1][0],
+    length: match[1].length,
+    info: Boolean(match[2] && match[2].trim()),
+  };
+}
+
+/**
+ * Bounds of the wrapper around the message: the first fence line opens it and
+ * the LAST matching fence line closes it. Pairing with the first inner fence
+ * truncates a message whose body contains its own fenced code block:
+ *
+ *     ```              <- wrapper
+ *     feat: x
+ *
+ *     Example:
+ *     ```              <- body block, not the wrapper's close
+ *     code
+ *     ```
+ *     ```              <- wrapper close
+ *
+ * An unterminated opener returns `undefined`; the caller treats the rest of
+ * the text as the message.
+ */
+function fenceBounds(lines: string[]): { open: number; close: number } | undefined {
+  const open = lines.findIndex((line) => fenceMarker(line) !== undefined);
+  if (open < 0) {
+    return undefined;
+  }
+  const opener = fenceMarker(lines[open])!;
+  for (let index = lines.length - 1; index > open; index--) {
+    const marker = fenceMarker(lines[index]);
+    if (
+      marker &&
+      !marker.info &&
+      marker.char === opener.char &&
+      marker.length >= opener.length
+    ) {
+      return { open, close: index };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * True only for a one-line introduction such as "Here is the commit message:".
+ * A subject line is content, and a body may legitimately contain a code fence,
+ * so a blank line or a conventional-commit prefix disqualifies the prefix.
+ */
+function isPreamble(lines: string[]): boolean {
+  const nonBlank = lines.filter((line) => line.trim());
+  if (nonBlank.length !== 1) {
+    return false;
+  }
+  const line = nonBlank[0].trim();
+  // Only an explicit introduction counts, anchored at the start of the line.
+  // A colon-ended subject such as "Update docs:", "Update message:",
+  // "Fix the output:", or "Handle the following:" must stay in the message.
+  const introduction =
+    /^(?:here(?:'s| is)\b|below is\b|the following (?:is|are)\b|(?:the )?commit message\b|output\s*:)/i.test(
+      line
+    );
+  return (
+    line.length <= 120 &&
+    line.endsWith(":") &&
+    introduction &&
+    !/^[A-Za-z]+(?:\([^)]*\))?!?: /.test(line)
+  );
+}
+
+function trimBlankLines(value: string): string {
+  return value.replace(/^[ \t]*\n+/, "").replace(/\n+[ \t]*$/, "").replace(/[ \t]+$/, "");
 }
 
 function loadSkill(skillPath: string): string | undefined {
@@ -62,8 +223,12 @@ function buildMessages(
   let system = BASE_PROMPT;
   if (skill) {
     system +=
-      "\n\nThe user provided additional commit-message guidelines. You MUST follow them strictly:\n\n" +
-      skill;
+      "\n\nThe user provided additional commit-message guidelines. Follow them strictly:" +
+      "\n\n" +
+      skill +
+      // The skill is appended after the contract, so restate it last: style
+      // guidance must not reintroduce fences or labels.
+      "\n\nThese guidelines refine wording and conventions only. Your reply must still be plain text in the Output contract shape: the first line is the subject, with no Markdown fences, no labels, and no commentary.";
   }
 
   let user = `Write a commit message for the following diff:\n\n${truncate(

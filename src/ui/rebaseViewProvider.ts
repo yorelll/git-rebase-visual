@@ -56,6 +56,7 @@ import { LockStore } from "../lock/lockStore";
 import {
   generateMessage,
   generateFromDiff,
+  normalizeCommitMessage,
   getStagedDiff,
   getWorkingDiff,
 } from "../llm/messageGen";
@@ -4134,7 +4135,10 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
             text = await generateFromDiff(diff, getLlmConfig(), opts, onDelta, requestOptions);
           }
           if (this.compose.acceptsActiveSession(sessionId, revision)) {
-            this.compose.post({ type: "genResult", text: text || "" });
+            // The page splits on the first line, so a model that ignores the
+            // no-fence contract would put "```" into Subject. Normalize here;
+            // the page also unwraps defensively.
+            this.compose.post({ type: "genResult", text: normalizeCommitMessage(text || "") });
           }
         } catch (e: any) {
           // Gate terminal events like `genDelta`/`genResult`: a cancelled
