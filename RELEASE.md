@@ -119,6 +119,13 @@ code --install-extension dist-vsix/git-rebase-visual-<version>.vsix
 
 ### 更新记录
 
+- **0.9.8** — 修复 AI 生成的 commit message 被 Markdown 代码块包裹时 Subject/Body 解析错误。**没有改变任何 Git 行为**。
+  - **现象**：AI 面板生成后，Subject 只剩 ` ``` `，真正的 subject 连同结尾围栏一起出现在 Body。原因是模型把整条 message 包进代码围栏，而面板按第一行切分 Subject/Body。
+  - **提示词（输出契约）**：整段回复只能是 commit message，前后不得有任何文字；第一行永远是 subject；禁止代码围栏、禁止 `Subject:`/`Body:` 标签、禁止前言与客套话。用户附加的 guidelines（skill）只调整措辞与规范，并在追加之后**再次重申**该契约，避免被覆盖。
+  - **解析（宿主 + 页面双层）**：`normalizeCommitMessage()` 剥离完整包裹（以**最后一个**匹配围栏收尾，因此正文自带的代码块不会被截断）、剥离行首锚定的显式导语（`Here is …` / `Below is …` / `The following is …` / `commit message` / `Output:`）、去掉标签、统一 CRLF 与首尾空行。Compose 页面只在整条消息被完整包裹时解包，覆盖 `genResult`、编辑面板的原始 message、恢复的草稿与 Apply 四条路径。
+  - **边界**：正文内部的代码块、冒号结尾且含 `message`/`output`/`following` 字样的合法 subject（如 `Update message:`、`Fix the output:`、`Handle the following:`）、更靠后的 `Body:` 字样都原样保留；带信息串的围栏行只能开启不能结束；支持 3 个以上反引号与 `~~~`。
+  - **验证**：三轮独立评审（0-9-14 阻断 3 项 → 0-9-15 阻断 2×P2 → **0-9-16 无异议，批准 push**），关键缺陷均在评审的独立副本中复现“改前必红”。新增 23 条测试；compose 家族与 webview DOM 113/113；完整套件 **549 项 / 549 通过、0 失败、0 取消、0 跳过**；两个类型检查零输出；VSIX 12 个条目、白名单校验通过，包内 `extension/dist/extension.js` 与现场重建逐字节相同。
+
 - **0.9.7** — 改动文件支持列表与树状两种显示；High Contrast Light 可读性、刷新排队不再谎报、清除按钮与拖拽边缘滚动。**没有改变任何 Git 行为**。
   - **树状显示**：「查看改动文件」改为「源代码管理」，标题行右侧悬停出现的切换图标在平铺列表与目录树间切换；图标显示点击后将切换到的模式。同一路径在已暂存/工作区两侧各自成树、不合并；每层目录先于文件、数字感知排序；折叠状态按仓库记忆；两种模式下所有动作与消息逐字节一致。目录行用 `aria-expanded` + `role="group"` 并带「暂存目录/工作区目录 + 完整路径」名称，刻意不使用 `tree` 角色（没有树式键盘导航）。切换按钮始终可点击，只用透明度控制显示。
   - **HC Light 待重放行**：3.58:1 → 7.60:1（悬停 9.84），只为该主题补一条取色，行仍保留透明度这一“待重放”线索。
