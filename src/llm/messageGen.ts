@@ -11,6 +11,7 @@ Output contract (strict):
 - Optionally, a blank line, then a body explaining what changed and why.
 - Never wrap the message in Markdown code fences (no \`\`\` lines).
 - Never add labels such as "Subject:" or "Body:", never add a preamble like "Here is the commit message", and never add commentary, apologies, or sign-offs.
+- Additional guidelines or user instructions may ask for a footer or trailer line (for example an issue id or "Fixes:"). If they do, keep it as the last lines of the body, inside the message; do not add a footer unless asked.
 - Additional user guidelines below refine the wording, language, and conventions; they never change this output contract.
 
 Correct shape:
@@ -82,7 +83,15 @@ export function normalizeCommitMessage(text: string): string {
       inner.trim() &&
       (bounds.open === 0 || (onlyBlankAfter && isPreamble(prefix)))
     ) {
-      value = trimBlankLines(inner);
+      // Keep whatever follows the closing fence: a required footer line (an
+      // issue id, "Fixes:") often lands outside the block. Dropping it
+      // silently is worse than leaving a stray sentence for the user to edit.
+      const trailing = trimBlankLines(after.join("\n"));
+      const body = trimBlankLines(inner);
+      value =
+        bounds.open === 0 && trailing && !body.endsWith(trailing)
+          ? `${body}\n\n${trailing}`
+          : body;
       continue;
     }
     break;
@@ -112,6 +121,31 @@ interface FenceMarker {
   length: number;
   /** A line with an info string ("```js") opens a block; it never closes one. */
   info: boolean;
+}
+
+/**
+ * Structural summary of the raw and normalized model output for the session
+ * log. It answers "did the model omit the footer, or did normalization drop
+ * it?" without writing the whole message to the log: compare the last line of
+ * each side. Truncated to keep each log line short.
+ */
+export function generatedTextSummary(raw: string, normalized: string): string {
+  const lastLine = (text: string): string => {
+    const lines = text
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!lines.length) {
+      return "(empty)";
+    }
+    const line = lines[lines.length - 1];
+    // Keep the tail: a footer or issue id at the end is what matters.
+    const chars = Array.from(line);
+    return chars.length > 80 ? `…${chars.slice(-80).join("")}` : line;
+  };
+  const unchanged = raw === normalized ? "（未变更）" : "";
+  return `LLM 输出 ${raw.length} 字符，末行="${lastLine(raw)}"；规范化后 ${normalized.length} 字符，末行="${lastLine(normalized)}"${unchanged}`;
 }
 
 /** A fence line: three or more backticks or tildes, optionally an info string. */
@@ -228,7 +262,7 @@ function buildMessages(
       skill +
       // The skill is appended after the contract, so restate it last: style
       // guidance must not reintroduce fences or labels.
-      "\n\nThese guidelines refine wording and conventions only. Your reply must still be plain text in the Output contract shape: the first line is the subject, with no Markdown fences, no labels, and no commentary.";
+      "\n\nThese guidelines change only the wording, conventions, and any footer they ask for. Your reply must still be plain text in the Output contract shape: the first line is the subject, with no Markdown fences, no Subject:/Body: labels, and no commentary. If a footer is asked for, keep it as the last lines of the body, inside the message; do not add one otherwise.";
   }
 
   let user = `Write a commit message for the following diff:\n\n${truncate(

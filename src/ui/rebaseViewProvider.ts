@@ -57,6 +57,7 @@ import {
   generateMessage,
   generateFromDiff,
   normalizeCommitMessage,
+  generatedTextSummary,
   getStagedDiff,
   getWorkingDiff,
 } from "../llm/messageGen";
@@ -4138,7 +4139,9 @@ export class RebaseViewProvider implements vscode.WebviewViewProvider {
             // The page splits on the first line, so a model that ignores the
             // no-fence contract would put "```" into Subject. Normalize here;
             // the page also unwraps defensively.
-            this.compose.post({ type: "genResult", text: normalizeCommitMessage(text || "") });
+            const normalized = normalizeCommitMessage(text || "");
+            this.log("generate", generatedTextSummary(text || "", normalized));
+            this.compose.post({ type: "genResult", text: normalized });
           }
         } catch (e: any) {
           // Gate terminal events like `genDelta`/`genResult`: a cancelled

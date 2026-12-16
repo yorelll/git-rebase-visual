@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildMessages, normalizeCommitMessage } from "../src/llm/messageGen";
+import { buildMessages, generatedTextSummary, normalizeCommitMessage } from "../src/llm/messageGen";
 
 const SUBJECT = "feat(storage): rename the status field";
 const BODY = "1. use the shared helper\n2. keep the public definition in sync";
@@ -130,4 +130,46 @@ test("the system prompt states the plain-text output contract", () => {
   assert.match(system.content, /Nothing before it, nothing after it/i);
   assert.match(system.content, /Never wrap the message in Markdown code fences/i);
   assert.match(system.content, /The FIRST line is always the subject/i);
+  assert.match(system.content, /may ask for a footer or trailer line/i);
+  assert.match(system.content, /do not add a footer unless asked/i);
+});
+
+test("a footer written after the closing wrapper is kept, not dropped", () => {
+  assert.equal(
+    normalizeCommitMessage("```\n" + `${SUBJECT}\n\n${BODY}` + "\n```\nTICKET-12345"),
+    `${SUBJECT}\n\n${BODY}\n\nTICKET-12345`
+  );
+});
+
+test("a footer inside the wrapper stays the last line of the body", () => {
+  assert.equal(
+    normalizeCommitMessage("```\n" + `${SUBJECT}\n\n${BODY}\n\nTICKET-12345` + "\n```"),
+    `${SUBJECT}\n\n${BODY}\n\nTICKET-12345`
+  );
+});
+
+test("generatedTextSummary reports the last line of the raw and normalized text", () => {
+  // Raw last line is the closing fence; normalized last line is the footer.
+  // A mutant that printed the normalized line on both sides would fail here.
+  const raw = `\`\`\`\n${SUBJECT}\n\n${BODY}\n\nTICKET-12345\n\`\`\``;
+  const normalized = normalizeCommitMessage(raw);
+  const summary = generatedTextSummary(raw, normalized);
+  assert.match(summary, /末行="```"/);
+  assert.match(summary, /规范化后.*末行="TICKET-12345"/);
+  assert.doesNotMatch(summary, /未变更/);
+  assert.match(generatedTextSummary("feat: x", "feat: x"), /未变更/);
+});
+
+test("a footer present both inside and outside the wrapper is not duplicated", () => {
+  assert.equal(
+    normalizeCommitMessage("```\n" + `${SUBJECT}\n\n${BODY}\n\nTICKET-12345` + "\n```\nTICKET-12345"),
+    `${SUBJECT}\n\n${BODY}\n\nTICKET-12345`
+  );
+});
+
+test("generatedTextSummary keeps the tail of a long last line", () => {
+  const line = "x".repeat(100) + "TICKET-12345";
+  const summary = generatedTextSummary(line, line);
+  assert.ok(summary.includes("…"), "the long line is truncated");
+  assert.match(summary, /TICKET-12345/);
 });
